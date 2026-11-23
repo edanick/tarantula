@@ -32,6 +32,8 @@ tests/output/ratelimit_*.cfg
 # Tracing test fixtures, written at runtime by tests10.srp
 tests/output/tracing_*.cfg
 tests/output/trace_access.log
+tests/output/trace_fresh_*/
 
-# Live tracing smoke log (tests/site/tracing.srp, port 18090)
+# Live tracing smoke logs (tests/site/tracing.srp, port 18090)
 tests/site/output/trace.log
+output/

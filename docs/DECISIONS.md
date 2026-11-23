@@ -96,7 +96,7 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. `tests9.srp` holds the rate-limit checks and `tests10.srp` holds the tracing checks. The Rust bootstrap compiler currently cannot resolve project
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks and `tests10.srp` holds the tracing checks, including a fresh nested log directory. The Rust bootstrap compiler currently cannot resolve project
   modules from a `tests/` entry (it fails on all ten manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
@@ -187,3 +187,12 @@ These are not owner decisions; they are facts a reader needs to know.
   config values. `std log.sr`'s `toFile` overwrites the file and its default
   sink is stdout, so this module uses `eprintln` plus a guarded read/rewrite
   instead; neither std module was changed.
+- **The log directory is created by a segment walk through a tiny shim.**
+  `emitting` a line first calls `ensureTraceLogDir`, which walks each parent
+  segment of a validated relative path (no `..`, no drive/absolute prefix, no
+  control characters). `src/std/dirshim.sr` issues the raw `CreateDirectoryA`
+  on Windows and delegates to `fs.createDir` elsewhere. The shim lives under a
+  `std` path component because the Rust compiler grants raw win32 imports only
+  to std sources, while the self-host compiler silently drops the same call
+  from its std `fs` module (probed on both). This mirrors the self-host
+  compiler's own `objcache.objMakeDir` pattern; no core file was changed.

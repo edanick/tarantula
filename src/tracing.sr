@@ -4,6 +4,7 @@ import * from encoding;
 import * from fs;
 import * from http_server;
 import * from time;
+import * from dirshim;
 
 mod export tracing;
 
@@ -111,6 +112,43 @@ private bool safeHeaderName(string name) {
     return true;
 }
 
+// A configured log path stays inside the server's working-directory tree:
+// relative only, no drive/ADS colon, no control characters and no `..`
+// traversal. Both configureInto and emitAccessLine use this, so a direct
+// assignment to cfg.logFile cannot escape the tree either.
+private bool safeLogFilePath(string path) {
+    if (path.length == 0) { return false; }
+    if (path.length > maxLogPathChars()) { return false; }
+    char first = path[0];
+    if (first == '/' || first == '\\') { return false; }
+    for (int i = 0; i < path.length; i++) {
+        char c = path[i];
+        if (c == ':' || (int)c < 32 || (int)c == 127) { return false; }
+        if (c == '.' && i + 1 < path.length && path[i + 1] == '.') { return false; }
+    }
+    return true;
+}
+
+// CreateDirectoryA does not create intermediate parents. Walk the log file's
+// parent one segment at a time, the same way src/handler.sr creates its cache
+// tree, so a fresh install can write "output/trace.log" without a pre-existing
+// "output" folder. Existing segments are a harmless no-op; the walk is bounded
+// by the 1024-character path cap and never sees a `..` (safeLogFilePath above).
+private void ensureTraceLogDir(string path) {
+    int last = -1;
+    for (int i = 0; i < path.length; i++) {
+        if (path[i] == '/' || path[i] == '\\') { last = i; }
+    }
+    if (last <= 0) { return; }
+    string parent = path.substr(0, last);
+    for (int i = 0; i <= parent.length; i++) {
+        if (i == parent.length || parent[i] == '/' || parent[i] == '\\') {
+            string step = parent.substr(0).substr(0, i);
+            if (step.length > 2) { dirshim.makeTraceLogDir(step); }
+        }
+    }
+}
+
 // Control characters in a raw request target are replaced so a hostile path
 // cannot inject a second log line. The path is still the raw target — query
 // included — and is only shortened to the documented bound.
@@ -211,9 +249,7 @@ public void configureInto(traceConfig cfg, configNode node) {
     }
 
     string logFile = node.field("log_file").stringValue();
-    if (logFile.length > 0 && logFile.length <= maxLogPathChars()) {
-        cfg.logFile = logFile;
-    }
+    if (safeLogFilePath(logFile)) { cfg.logFile = logFile; }
 }
 
 public string headerName(traceConfig cfg) {
@@ -239,11 +275,13 @@ public void beginInto(traceRecord rec, traceConfig cfg, string incomingHeaderVal
 
 private void emitAccessLine(string path, string line) {
     // eprintln already appends the newline. The file form explicitly appends
-    // one, and is only used when the configured directory exists.
+    // one, and creates any missing parent segments first (bounded walk).
     if (path.length == 0) {
         eprintln(line);
         return;
     }
+    if (!safeLogFilePath(path)) { return; }
+    ensureTraceLogDir(path);
     string existing = "";
     if (fs.exists(path)) { existing = fs.readString(path); }
     if (existing.length > maxLogBytes()) { return; }

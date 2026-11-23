@@ -8,6 +8,7 @@ void main() {
     tracing_checks.checkGeneratedAndIncomingIds();
     tracing_checks.checkAccessLineFormat();
     tracing_checks.checkNoSecretsAndBounds();
+    tracing_checks.checkFreshLogDirectory();
     tracing_checks.checkSiteWiring();
     printline("all tracing checks passed");
 }

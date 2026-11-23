@@ -1,0 +1,29 @@
+import * from fs;
+
+#on WINDOWS
+import * from win32.kernel32;
+#off
+
+// Low-level directory creation for Tarantula's bounded log-path helper.
+//
+// Both core compilers accept this module because it lives under a `std` path
+// component: the Rust compiler grants raw win32 imports only to std sources,
+// and the self-host compiler resolves the same export from a direct import.
+// Neither std fs.createDir nor fs.folder.create works on the self-host build
+// (the std void creators silently no-op there, as recorded in DECISIONS.md),
+// while the Rust compiler rejects a direct win32.kernel32 import in ordinary
+// project modules. This shim is the intersection that works on both, mirroring
+// the self-host compiler's own objcache.objMakeDir pattern.
+//
+// One function, one OS call, caller-owned path string, primitive return-free
+// signature. Callers do the segment walking and all path validation.
+
+mod export dirshim;
+
+public void makeTraceLogDir(string path) {
+    #on WINDOWS
+    CreateDirectoryA(path, null);
+    #else
+    fs.createDir(path);
+    #off
+}
