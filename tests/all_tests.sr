@@ -1,0 +1,14 @@
+import * from eml_compile;
+import * from site_read;
+import * from config_checks;
+
+// Config, EML and site checks. Import order is significant on the bootstrap
+// compiler; keep this order. The router and cache checks live in their own
+// binary (router_cache_tests.sr) because the larger module set faults at
+// startup on this compiler.
+void main() {
+    config_checks.checkConfigReading();
+    eml_compile.checkEmlCompilation();
+    site_read.checkSiteReading();
+    printline("all config/eml/site checks passed");
+}

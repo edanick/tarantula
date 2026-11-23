@@ -1,0 +1,16 @@
+{
+    name: "demo_site",
+    domain: "localhost",
+    port: 18085,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    routes: [
+        {
+            path: "register",
+            type: "POST|GET",
+            logic: "register.sr"
+        }
+    ],
+    output: "demo.exe"
+}

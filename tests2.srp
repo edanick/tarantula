@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_router_cache",
+    entry: "tests/router_cache_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/router_cache_tests.exe"
+}

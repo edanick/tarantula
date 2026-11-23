@@ -1,0 +1,128 @@
+import * from site;
+
+mod export router;
+
+// Route table matching. Static paths match literally; a `:name` segment
+// captures one segment and a `*name` segment captures the rest. Path matching
+// and method matching are separate results so a path that matches with the
+// wrong verb can answer 405 with an Allow header instead of a 404.
+
+class routeMatch {
+    public bool matched;
+    public bool pathMatched;
+    public routeConfig target;
+    public string[] paramNames;
+    public string[] paramValues;
+
+    construct {
+        this.matched = false;
+        this.pathMatched = false;
+        this.target = new routeConfig();
+        this.paramNames = [];
+        this.paramValues = [];
+    }
+}
+
+// The URL path as the dispatcher sees it: no query string, no leading slash,
+// no trailing slash (the root is the empty string).
+public string cleanPath(string rawPath) {
+    string path = rawPath;
+    int query = -1;
+    for (int i = 0; i < path.length; i++) {
+        if (path[i] == '?') { query = i; break; }
+    }
+    if (query >= 0) { path = path.substr(0, query); }
+    while (path.length > 0 && path[0] == '/') { path = path.substr(1); }
+    while (path.length > 0 && path[path.length - 1] == '/') {
+        path = path.substr(0, path.length - 1);
+    }
+    return path;
+}
+
+private string[] splitPath(string path) {
+    string[] parts = [];
+    int start = 0;
+    for (int i = 0; i <= path.length; i++) {
+        if (i == path.length || path[i] == '/') {
+            parts.push(path.substr(start).substr(0, i - start));
+            start = i + 1;
+        }
+    }
+    return parts;
+}
+
+private bool segmentsMatch(routeConfig route, string[] routeParts, string[] urlParts, routeMatch result) {
+    int routeCount = routeParts.length;
+    int urlCount = urlParts.length;
+    int limit = routeCount;
+    bool trailingWildcard = false;
+    if (routeCount > 0 && routeParts[routeCount - 1].length > 1 && routeParts[routeCount - 1][0] == '*') {
+        if (urlCount < routeCount - 1) { return false; }
+        limit = routeCount - 1;
+        trailingWildcard = true;
+    } else if (routeCount != urlCount) {
+        return false;
+    }
+    for (int i = 0; i < limit; i++) {
+        string pattern = routeParts[i];
+        string actual = urlParts[i];
+        if (pattern.length > 1 && pattern[0] == ':') {
+            result.paramNames.push(pattern.substr(1));
+            result.paramValues.push(actual);
+        } else if (pattern.length > 1 && pattern[0] == '*') {
+            string middleRest = "";
+            for (int j = i; j < urlCount; j++) {
+                if (j > i) { middleRest += "/"; }
+                middleRest += urlParts[j];
+            }
+            result.paramNames.push(pattern.substr(1));
+            result.paramValues.push(middleRest);
+            return true;
+        } else {
+            if (pattern != actual) { return false; }
+        }
+    }
+    if (trailingWildcard) {
+        string tail = routeParts[routeCount - 1];
+        string rest = "";
+        for (int j = limit; j < urlCount; j++) {
+            if (j > limit) { rest += "/"; }
+            rest += urlParts[j];
+        }
+        result.paramNames.push(tail.substr(1));
+        result.paramValues.push(rest);
+    }
+    return true;
+}
+
+// Fills a caller-owned result: the bootstrap compiler mis-indexes fields on a
+// class returned by a cross-module free function, so the server never uses
+// the returning `match` wrapper below.
+public void matchRouteInto(routeConfig[] routes, string rawPath, string method, routeMatch result) {
+    string path = cleanPath(rawPath);
+    string[] urlParts = splitPath(path);
+    bool pathHit = false;
+
+    for (int i = 0; i < routes.length; i++) {
+        routeConfig route = routes[i];
+        string[] routeParts = splitPath(cleanPath(route.path));
+        routeMatch attempt = new routeMatch();
+        if (!segmentsMatch(route, routeParts, urlParts, attempt)) { continue; }
+        pathHit = true;
+        if (!route.allows(method)) { continue; }
+        result.matched = true;
+        result.pathMatched = true;
+        result.target = route;
+        result.paramNames = attempt.paramNames;
+        result.paramValues = attempt.paramValues;
+        return result;
+    }
+
+    result.pathMatched = pathHit;
+}
+
+public routeMatch matchRoute(routeConfig[] routes, string rawPath, string method) {
+    routeMatch result = new routeMatch();
+    matchRouteInto(routes, rawPath, method, result);
+    return result;
+}

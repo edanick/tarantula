@@ -1,0 +1,11 @@
+{
+    name: "tarantula",
+    version: "0.1.0",
+    description: "Web server and web framework written in Silver",
+    type: "app",
+    entry: "compiler_driver.sr",
+    sources: [
+        "src"
+    ],
+    output: "tarantula.exe"
+}

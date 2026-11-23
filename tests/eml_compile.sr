@@ -1,0 +1,20 @@
+import * from eml_markup;
+
+// Compiles the owner's example markup. Checks bare text content, the import
+// header, component logic collection, server-block omission and the emitted
+// HTML document shape.
+public void checkEmlCompilation() {
+    emlResult result = eml_markup.compileFile("tests/fixtures/page.eml");
+    string html = result.html;
+
+    if (!html.contains("<!DOCTYPE html>")) { exit(40); }
+    if (!html.contains("<title>My Title</title>")) { exit(41); }
+    if (!html.contains("<link rel=\"stylesheet\" href=\"style.css\" />")) { exit(42); }
+    if (!html.contains("<script src=\"abc.js\"></script>")) { exit(43); }
+    if (!html.contains("Hello from a page")) { exit(44); }
+    if (html.contains("evaluated per request")) { exit(45); }
+    if (result.components.length != 1) { exit(46); }
+    if (result.components[0] != "my_custom_element.sr") { exit(47); }
+    if (result.imports.length != 1) { exit(48); }
+    printline("eml checks ok");
+}

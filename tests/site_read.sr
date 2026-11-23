@@ -1,0 +1,28 @@
+import * from site;
+
+// Reads a site `.srp` manifest and checks the defaults, the explicit keys,
+// the packed method string and the list method form.
+public void checkSiteReading() {
+    siteConfig cfg = site.read("tests/fixtures/shop.srp");
+
+    if (cfg.domain != "shop.example") { exit(20); }
+    if (cfg.port != 9090) { exit(21); }
+    if (cfg.autoServeEml) { exit(22); }
+    if (cfg.routes.length != 2) { exit(23); }
+
+    routeConfig packed = cfg.routes[0];
+    if (packed.path != "register") { exit(24); }
+    if (!packed.allows("POST")) { exit(25); }
+    if (!packed.allows("GET")) { exit(26); }
+    if (packed.allows("DELETE")) { exit(27); }
+
+    routeConfig any = cfg.routes[1];
+    if (!any.allows("PATCH")) { exit(28); }
+    if (!any.anyMethod) { exit(29); }
+
+    string root = cfg.root;
+    if (root.length == 0) { exit(30); }
+    string resolved = site.resolvePath(cfg, "public");
+    if (resolved.length == 0) { exit(31); }
+    printline("site checks ok");
+}

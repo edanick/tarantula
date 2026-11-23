@@ -1,0 +1,16 @@
+# Build output
+build/
+target/
+
+# Cache (lives next to the executable)
+cache/
+
+# Compiled binaries
+*.exe
+*.o
+*.srbc
+*.sbcr
+
+# Generated / scratch
+*.bak
+*.tmp

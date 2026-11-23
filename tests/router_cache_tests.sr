@@ -1,0 +1,10 @@
+import * from router_match;
+import * from cache_invalidate;
+
+// Router and cache checks, kept in a separate binary from the config/EML/site
+// checks because the bootstrap compiler faults on the larger module set.
+void main() {
+    router_match.checkRouterMatching();
+    cache_invalidate.checkCacheInvalidation();
+    printline("all router/cache checks passed");
+}

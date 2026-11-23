@@ -1,0 +1,350 @@
+import * from fs;
+import * from eml;
+
+mod export eml_markup;
+
+// EML markup dialect: `.eml` source to HTML.
+//
+// Built on the base EML tree types (`eml.EmlNode`, `eml.EmlDocument`) rather
+// than a second markup model. The base grammar has no text nodes and no file
+// header, so this parser adds exactly two things the owner's own page needs:
+//
+//   title { My Title }              -> a bare name not followed by `(`, `{`,
+//                                     `;` or `,` is text on the parent
+//   import * from my_component;     -> a header line before the first element
+//
+// Everything else is the base grammar: `name attrList? ( block | ";" )`,
+// comma-separated `Name="value"` attributes, `()` optional, `//` and `/* */`
+// comments, and an optional `;` after a block's closing brace.
+//
+// Dialect elements: `page` is the document root, `head`/`body`/`title` are
+// normal HTML, `script` with `src` is an external script, `link` is a
+// stylesheet reference, `component` contributes its children to the HTML and
+// names its behaviour file in `logic`, and `server` is omitted from the HTML
+// entirely (it is compiled and run per request by the server dialect).
+
+class emlResult {
+    public string html;
+    public string[] imports;
+    public string[] components;
+
+    construct {
+        this.html = "";
+        this.imports = [];
+        this.components = [];
+    }
+}
+
+class emlDialectParser {
+    private string src;
+    private int pos;
+    private int len;
+    public string[] imports;
+    public string[] components;
+
+    construct(string source) {
+        this.src = source;
+        this.pos = 0;
+        this.len = source.length;
+        this.imports = [];
+        this.components = [];
+    }
+
+    private void skip() {
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                this.pos++;
+            } else if (c == '/' && this.pos + 1 < this.len && this.src[this.pos + 1] == '/') {
+                this.pos += 2;
+                while (this.pos < this.len && this.src[this.pos] != '\n') { this.pos++; }
+            } else if (c == '/' && this.pos + 1 < this.len && this.src[this.pos + 1] == '*') {
+                this.pos += 2;
+                while (this.pos + 1 < this.len) {
+                    if (this.src[this.pos] == '*' && this.src[this.pos + 1] == '/') {
+                        this.pos += 2;
+                        break;
+                    }
+                    this.pos++;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    private char peek() {
+        if (this.pos >= this.len) { return ' '; }
+        return this.src[this.pos];
+    }
+
+    private char advance() {
+        char c = this.peek();
+        this.pos++;
+        return c;
+    }
+
+    private string slice(int start, int endExclusive) {
+        string tail = this.src.substr(start);
+        return tail.substr(0, endExclusive - start);
+    }
+
+    private bool isNameStart(char c) {
+        if (c == '_' || c == '-') { return true; }
+        if (c >= 'a' && c <= 'z') { return true; }
+        if (c >= 'A' && c <= 'Z') { return true; }
+        return false;
+    }
+
+    private bool isNameChar(char c) {
+        if (this.isNameStart(c)) { return true; }
+        if (c >= '0' && c <= '9') { return true; }
+        if (c == ':' || c == '.' || c == '@') { return true; }
+        return false;
+    }
+
+    private string parseName() {
+        int start = this.pos;
+        while (this.pos < this.len && this.isNameChar(this.src[this.pos])) { this.pos++; }
+        return this.slice(start, this.pos);
+    }
+
+    private string parseValue() {
+        this.skip();
+        if (this.pos >= this.len) { return ""; }
+        if (this.src[this.pos] == '"' || this.src[this.pos] == '\'') {
+            char quote = this.advance();
+            string[] parts = [];
+            while (this.pos < this.len) {
+                char c = this.advance();
+                if (c == quote) { break; }
+                if (c == '\\' && this.pos < this.len) {
+                    char n = this.advance();
+                    if (n == 'n') { parts.push("\n"); }
+                    else if (n == 't') { parts.push("\t"); }
+                    else if (n == 'r') { parts.push("\r"); }
+                    else { parts.push((string)n); }
+                } else {
+                    parts.push((string)c);
+                }
+            }
+            return parts.join("");
+        }
+        int start = this.pos;
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == ',' || c == ')') { break; }
+            this.pos++;
+        }
+        return this.slice(start, this.pos).trim();
+    }
+
+    private void parseAttributes(EmlNode el) {
+        this.advance();
+        this.skip();
+        if (this.peek() == ')') { this.advance(); return; }
+        while (this.pos < this.len) {
+            this.skip();
+            if (this.peek() == ')') { this.advance(); break; }
+            string name = this.parseName();
+            if (name.length == 0) {
+                if (this.peek() == ',') { this.advance(); continue; }
+                break;
+            }
+            this.skip();
+            if (this.peek() != '=') {
+                if (this.peek() == ',') { this.advance(); continue; }
+                break;
+            }
+            this.advance();
+            string value = this.parseValue();
+            el.setAttribute(name, value);
+            this.skip();
+            if (this.peek() == ',') { this.advance(); continue; }
+            if (this.peek() == ')') { this.advance(); break; }
+            break;
+        }
+    }
+
+    // A bare name with no attribute list, block or terminator is text. The
+    // caller appends it to the current parent (with a single space between
+    // consecutive words). Returns whether text was consumed.
+    private bool parseText(EmlNode parent) {
+        int start = this.pos;
+        string word = this.parseName();
+        if (word.length == 0) { return false; }
+        this.skip();
+        char next = this.peek();
+        if (next == '(' || next == '{' || next == ';' || next == ',') {
+            // Rewind before the word so parseElement can read the name again.
+            this.pos = start;
+            return false;
+        }
+        if (parent.text.length > 0) { parent.text += " "; }
+        parent.text += word;
+        return true;
+    }
+
+    private EmlNode parseElement() {
+        this.skip();
+        string name = this.parseName();
+        // `component export foo (...)` is one declaration: `export` is a
+        // modifier on the following name, not an element of its own.
+        if (name == "export") {
+            this.skip();
+            name = this.parseName();
+        }
+        EmlNode el = new EmlNode();
+        el.name = name;
+        if (el.name.length == 0) {
+            this.advance();
+            return el;
+        }
+        this.skip();
+        if (this.peek() == '(') { this.parseAttributes(el); }
+        this.skip();
+        if (this.peek() == '{') {
+            this.advance();
+            while (this.pos < this.len) {
+                this.skip();
+                if (this.pos >= this.len) { break; }
+                if (this.peek() == '}') { this.advance(); break; }
+                if (this.parseText(el)) { continue; }
+                EmlNode kid = this.parseElement();
+                if (kid.name.length > 0) { el.addChild(kid); }
+            }
+            this.skip();
+            if (this.peek() == ';') { this.advance(); }
+            return el;
+        }
+        if (this.peek() == ';') { this.advance(); }
+        return el;
+    }
+
+    private void parseHeader() {
+        string line = "";
+        while (this.pos < this.len && this.src[this.pos] != ';') {
+            line += (string)this.src[this.pos];
+            this.pos++;
+        }
+        if (this.pos < this.len) { this.pos++; }
+        line = line.trim();
+        this.imports.push(line);
+    }
+
+    private bool headerAhead() {
+        int save = this.pos;
+        string word = this.parseName();
+        bool isImport = (word == "import");
+        this.pos = save;
+        return isImport;
+    }
+
+    public EmlDocument parseDocument() {
+        EmlDocument doc = new EmlDocument();
+        while (this.pos < this.len) {
+            this.skip();
+            if (this.pos >= this.len) { break; }
+            if (this.peek() == '}' || this.peek() == ';') { this.advance(); continue; }
+            if (this.headerAhead()) { this.parseHeader(); continue; }
+            EmlNode el = this.parseElement();
+            if (el.name.length > 0) { doc.root.addChild(el); }
+        }
+        return doc;
+    }
+}
+
+private string escapeHtml(string value) {
+    string[] parts = [];
+    for (int i = 0; i < value.length; i++) {
+        char c = value[i];
+        if (c == '&') { parts.push("&amp;"); }
+        else if (c == '<') { parts.push("&lt;"); }
+        else if (c == '>') { parts.push("&gt;"); }
+        else if (c == '"') { parts.push("&quot;"); }
+        else if (c == '\'') { parts.push("&#39;"); }
+        else { parts.push((string)c); }
+    }
+    return parts.join("");
+}
+
+private string renderAttributes(EmlNode el) {
+    string[] names = el.attributeNames();
+    string result = "";
+    for (int i = 0; i < names.length; i++) {
+        string key = names[i];
+        string val = el.attribute(key);
+        result += " " + key + "=\"" + escapeHtml(val) + "\"";
+    }
+    return result;
+}
+
+private bool isVoid(string tag) {
+    if (tag == "link" || tag == "meta" || tag == "br" || tag == "img") { return true; }
+    if (tag == "input" || tag == "hr" || tag == "source" || tag == "area") { return true; }
+    if (tag == "base" || tag == "col" || tag == "embed" || tag == "param") { return true; }
+    if (tag == "track" || tag == "wbr") { return true; }
+    return false;
+}
+
+private void collectComponents(EmlNode el, string[] found) {
+    string tag = el.name;
+    if (tag == "component" || el.hasAttribute("logic")) {
+        string logic = el.attribute("logic");
+        if (logic.length > 0) { found.push(logic); }
+    }
+    EmlNode[] kids = el.children("");
+    for (int i = 0; i < kids.length; i++) { collectComponents(kids[i], found); }
+}
+
+private string renderNode(EmlNode el, string[] components) {
+    string tag = el.name;
+    if (tag == "server") { return ""; }
+    if (tag == "component" || el.hasAttribute("logic")) {
+        string logic = el.attribute("logic");
+        if (logic.length > 0) { components.push(logic); }
+        string inner = "";
+        EmlNode[] partKids = el.children("");
+        for (int i = 0; i < partKids.length; i++) {
+            inner += renderNode(partKids[i], components);
+        }
+        return inner;
+    }
+    if (tag == "page") {
+        string pageInner = "";
+        EmlNode[] pageKids = el.children("");
+        for (int i = 0; i < pageKids.length; i++) {
+            pageInner += renderNode(pageKids[i], components);
+        }
+        return "<!DOCTYPE html>\n<html>\n" + pageInner + "</html>\n";
+    }
+
+    string attrs = renderAttributes(el);
+    string inner = escapeHtml(el.text);
+    EmlNode[] kids = el.children("");
+    for (int i = 0; i < kids.length; i++) {
+        inner += renderNode(kids[i], components);
+    }
+    if (isVoid(tag)) { return "<" + tag + attrs + " />\n"; }
+    return "<" + tag + attrs + ">" + inner + "</" + tag + ">\n";
+}
+
+public emlResult compile(string source) {
+    emlDialectParser parser = new emlDialectParser(source);
+    EmlDocument doc = parser.parseDocument();
+    string[] components = [];
+    string html = "";
+    EmlNode[] tops = doc.root.children("");
+    for (int i = 0; i < tops.length; i++) {
+        html += renderNode(tops[i], components);
+    }
+    emlResult result = new emlResult();
+    result.html = html;
+    result.imports = parser.imports;
+    result.components = components;
+    return result;
+}
+
+public emlResult compileFile(string path) {
+    return compile(fs.readString(path));
+}

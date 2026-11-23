@@ -1,0 +1,26 @@
+import * from config;
+
+// Parses the data-shaped part of a site manifest without evaluating it as
+// Silver. Checks objects, arrays, strings, integers, booleans and a missing
+// field's fallback.
+public void checkConfigReading() {
+    string text = "{ name: \"shop\", port: 9090, auto_serve_eml: false, routes: [ { path: \"register\", type: \"POST|GET\", logic: \"register.sr\" }, { path: \"post/new\", type: \"*\", logic: \"api/new-post.sr\" } ] }";
+    configNode root = config.parseConfigText(text);
+
+    string name = root.field("name").stringValue();
+    int port = root.field("port").intValue(8080);
+    bool autoServe = root.field("auto_serve_eml").boolValue(true);
+    int missing = root.field("not_there").intValue(42);
+    configNode[] routes = root.field("routes").vals;
+
+    if (name != "shop") { exit(1); }
+    if (port != 9090) { exit(2); }
+    if (autoServe) { exit(3); }
+    if (missing != 42) { exit(4); }
+    if (routes.length != 2) { exit(5); }
+    string first = routes[0].field("path").stringValue();
+    string second = routes[1].field("logic").stringValue();
+    if (first != "register") { exit(6); }
+    if (second != "api/new-post.sr") { exit(7); }
+    printline("config checks ok");
+}

@@ -1,0 +1,143 @@
+import * from fs;
+import * from hash;
+import * from mime;
+import * from cache;
+import * from site;
+import * from eml_markup;
+
+mod export assets;
+
+// Static file serving: site pages first, then the public folder.
+//
+// The file is the URL (SPEC §5.2): `index.eml` is `/`, `about.eml` is
+// `/about`, while assets under `public` keep their extension. `.sr` files are
+// never served by default — they are modules, not endpoints. Every path is
+// checked segment by segment before it touches the filesystem, so a request
+// can never escape the site root or the public folder.
+
+class fileResult {
+    public bool present;
+    public string path;
+    public string mimeType;
+    public string body;
+    public string etag;
+    public int status;
+
+    construct {
+        this.present = false;
+        this.path = "";
+        this.mimeType = "";
+        this.body = "";
+        this.etag = "";
+        this.status = 200;
+    }
+}
+
+private string assetJoin(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+private bool safeRelative(string rel) {
+    if (rel.length == 0) { return true; }
+    int start = 0;
+    for (int i = 0; i <= rel.length; i++) {
+        if (i == rel.length || rel[i] == '/') {
+            string segment = rel.substr(start).substr(0, i - start);
+            if (segment == ".." || segment == "." || segment.length == 0) { return false; }
+            for (int c = 0; c < segment.length; c++) {
+                char ch = segment[c];
+                if (ch == '\\' || ch == ':' || ch == '*' || ch == '?') { return false; }
+            }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+private fileResult sendFile(string full, string body, string mimeType) {
+    fileResult result = new fileResult();
+    result.present = true;
+    result.path = full;
+    result.mimeType = mimeType;
+    result.body = body;
+    result.etag = (string)hash.fnv1(body);
+    result.status = 200;
+    return result;
+}
+
+private fileResult servePage(siteConfig cfg, cacheStore store, string rel, string extension) {
+    string name = rel;
+    if (name.length == 0) { name = "index"; }
+    string candidate = name + extension;
+    if (!safeRelative(candidate)) {
+        fileResult denied = new fileResult();
+        denied.status = 403;
+        return denied;
+    }
+    string full = assetJoin(cfg.root, candidate);
+    if (!fs.exists(full)) {
+        fileResult missing = new fileResult();
+        return missing;
+    }
+    if (extension == ".eml") {
+        string key = candidate + ".html";
+        string artifact = store.artifactPath(store.pagesDir, key);
+        string record = store.recordPath(store.pagesDir, key);
+        if (fs.exists(record) && cache.isFresh(full, record) && fs.exists(artifact)) {
+            return sendFile(full, fs.readString(artifact), "text/html");
+        }
+        emlResult compiled = eml_markup.compileFile(full);
+        fs.writeString(artifact, compiled.html);
+        cache.recordSource(full, record);
+        return sendFile(full, compiled.html, "text/html");
+    }
+    return sendFile(full, fs.readString(full), mime.fromFile(full));
+}
+
+// Fills a caller-owned result, for the same cross-module field-read reason as
+// the router and site layers. `servePage` returns only inside this module.
+public void resolveInto(siteConfig cfg, cacheStore store, string rel, fileResult result) {
+    if (!safeRelative(rel)) {
+        result.status = 403;
+        return;
+    }
+    if (cfg.autoServeEml) {
+        fileResult emlPage = servePage(cfg, store, rel, ".eml");
+        if (emlPage.present) { copyResult(emlPage, result); return; }
+        if (emlPage.status == 403) { result.status = 403; return; }
+    }
+    fileResult htmlPage = servePage(cfg, store, rel, ".html");
+    if (htmlPage.present) { copyResult(htmlPage, result); return; }
+    if (htmlPage.status == 403) { result.status = 403; return; }
+
+    string publicRoot = site.publicPath(cfg);
+    string assetRel = rel;
+    if (assetRel.length == 0) { assetRel = "index.html"; }
+    if (!safeRelative(assetRel)) {
+        result.status = 403;
+        return;
+    }
+    string full = assetJoin(publicRoot, assetRel);
+    if (!fs.exists(full)) { return; }
+    fileResult present = sendFile(full, fs.readString(full), mime.fromFile(full));
+    copyResult(present, result);
+}
+
+private void copyResult(fileResult srcResult, fileResult dstResult) {
+    dstResult.present = srcResult.present;
+    dstResult.path = srcResult.path;
+    dstResult.mimeType = srcResult.mimeType;
+    dstResult.body = srcResult.body;
+    dstResult.etag = srcResult.etag;
+    dstResult.status = srcResult.status;
+}
+
+public fileResult resolve(siteConfig cfg, cacheStore store, string rel) {
+    fileResult result = new fileResult();
+    resolveInto(cfg, store, rel, result);
+    return result;
+}

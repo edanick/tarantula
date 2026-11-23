@@ -1,0 +1,24 @@
+import * from fs;
+import * from hash;
+import * from cache;
+
+// Checks the FNV-1 + size record: an unchanged source stays fresh, a touched
+// source is re-recorded, and a changed source is reported stale.
+public void checkCacheInvalidation() {
+    string source = "tests/output/cache_source.txt";
+    string record = "tests/output/cache_source.record";
+    fs.writeString(source, "tarantula cache probe");
+    if (fs.exists(record)) { fs.delete(record); }
+
+    cache.recordSource(source, record);
+    cacheRecord first = cache.readRecord(record);
+    if (!first.valid) { exit(80); }
+    if (first.size != 21) { exit(81); }
+    if (first.hash != (string)hash.fnv1("tarantula cache probe")) { exit(82); }
+    if (!cache.isFresh(source, record)) { exit(83); }
+
+    fs.writeString(source, "tarantula cache probe changed");
+    if (cache.isFresh(source, record)) { exit(84); }
+    cache.recordSource(source, record);
+    if (!cache.isFresh(source, record)) { exit(85); }
+}

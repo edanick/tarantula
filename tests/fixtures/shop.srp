@@ -1,0 +1,20 @@
+{
+    name: "shop",
+    domain: "shop.example",
+    port: 9090,
+    auto_serve_eml: false,
+    public: "assets",
+    routes: [
+        {
+            path: "register",
+            type: "POST|GET",
+            logic: "register.sr"
+        },
+        {
+            path: "post/new",
+            type: "*",
+            logic: "api/new-post.sr"
+        }
+    ],
+    output: "shop.exe"
+}

@@ -1,0 +1,8 @@
+page {
+    head {
+        title { About }
+    }
+    body {
+        p { The file is the URL. }
+    }
+}

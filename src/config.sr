@@ -1,0 +1,234 @@
+import * from fs;
+
+mod export config;
+
+// A small, typed reader for the data-shaped part of a `.srp` manifest.
+//
+// Silver compilers do not accept a bare object literal as a statement, so a
+// site configuration cannot be evaluated as Silver source. `config` reads the
+// same `key: value` text as data. The shape is deliberately a subset:
+// objects, arrays, quoted strings, integers and the two booleans. Why a tree
+// of `configNode` and not `object`: `object` locals are rejected on both core
+// compilers, while a class with parallel `string[] keys` / `configNode[] vals`
+// arrays is ordinary Silver everywhere.
+//
+// The grammar is intentionally forgiving: trailing commas, `//` and `/* */`
+// comments, bare keys and bare scalar tokens are all accepted. A missing
+// field comes back as a node with kind "missing" rather than null, so callers
+// never have to handle a nullable return across a module boundary (a known
+// landmine on the bootstrap compiler).
+
+class configNode {
+    public string kind;
+    public string text;
+    public string[] keys;
+    public configNode[] vals;
+
+    construct {
+        this.kind = "missing";
+        this.text = "";
+        this.keys = [];
+        this.vals = [];
+    }
+
+    public configNode field(string key) {
+        for (int i = 0; i < this.keys.length; i++) {
+            if (this.keys[i] == key) { return this.vals[i]; }
+        }
+        configNode none = new configNode();
+        return none;
+    }
+
+    public bool isMissing() {
+        return this.kind == "missing";
+    }
+
+    public string stringValue() {
+        return this.text;
+    }
+
+    public int intValue(int fallback) {
+        if (this.isMissing()) { return fallback; }
+        if (this.text.length == 0) { return fallback; }
+        return (int)this.text;
+    }
+
+    public bool boolValue(bool fallback) {
+        if (this.isMissing()) { return fallback; }
+        if (this.text == "true") { return true; }
+        if (this.text == "false") { return false; }
+        return fallback;
+    }
+}
+
+class configParser {
+    private string src;
+    private int pos;
+    private int len;
+
+    construct(string source) {
+        this.src = source;
+        this.pos = 0;
+        this.len = source.length;
+    }
+
+    private void skip() {
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                this.pos++;
+            } else if (c == '/' && this.pos + 1 < this.len && this.src[this.pos + 1] == '/') {
+                this.pos += 2;
+                while (this.pos < this.len && this.src[this.pos] != '\n') { this.pos++; }
+            } else if (c == '/' && this.pos + 1 < this.len && this.src[this.pos + 1] == '*') {
+                this.pos += 2;
+                while (this.pos + 1 < this.len) {
+                    if (this.src[this.pos] == '*' && this.src[this.pos + 1] == '/') {
+                        this.pos += 2;
+                        break;
+                    }
+                    this.pos++;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    private char peek() {
+        if (this.pos >= this.len) { return ' '; }
+        return this.src[this.pos];
+    }
+
+    private char advance() {
+        char c = this.peek();
+        this.pos++;
+        return c;
+    }
+
+    // substr(start, n) means (start, LENGTH) on the self-host and (start, END)
+    // on the bootstrap. A single-argument tail followed by substr(0, count)
+    // has the same meaning on both, so every span in this file goes through
+    // this helper (same rule the http_server parser documents).
+    private string slice(int start, int endExclusive) {
+        string tail = this.src.substr(start);
+        return tail.substr(0, endExclusive - start);
+    }
+
+    private string parseString() {
+        this.advance();
+        string[] parts = [];
+        while (this.pos < this.len) {
+            char c = this.advance();
+            if (c == '"') { break; }
+            if (c == '\\' && this.pos < this.len) {
+                char n = this.advance();
+                if (n == 'n') { parts.push("\n"); }
+                else if (n == 't') { parts.push("\t"); }
+                else if (n == 'r') { parts.push("\r"); }
+                else if (n == '"') { parts.push("\""); }
+                else if (n == '\\') { parts.push("\\"); }
+                else { parts.push((string)n); }
+            } else {
+                parts.push((string)c);
+            }
+        }
+        return parts.join("");
+    }
+
+    private string parseBare() {
+        int start = this.pos;
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == ',' || c == '}' || c == ']' || c == ':' || c == '"') { break; }
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { break; }
+            this.pos++;
+        }
+        return this.slice(start, this.pos);
+    }
+
+    private configNode parseObject() {
+        configNode node = new configNode();
+        node.kind = "object";
+        this.advance();
+        while (this.pos < this.len) {
+            this.skip();
+            if (this.pos >= this.len) { break; }
+            if (this.src[this.pos] == '}') { this.advance(); break; }
+            string key = "";
+            if (this.src[this.pos] == '"') { key = this.parseString(); }
+            else { key = this.parseBare(); }
+            this.skip();
+            if (this.pos < this.len && this.src[this.pos] == ':') { this.advance(); }
+            configNode val = this.parseValue();
+            node.keys.push(key);
+            node.vals.push(val);
+            this.skip();
+            if (this.pos < this.len && this.src[this.pos] == ',') { this.advance(); }
+        }
+        return node;
+    }
+
+    private configNode parseArray() {
+        configNode node = new configNode();
+        node.kind = "array";
+        this.advance();
+        while (this.pos < this.len) {
+            this.skip();
+            if (this.pos >= this.len) { break; }
+            if (this.src[this.pos] == ']') { this.advance(); break; }
+            configNode val = this.parseValue();
+            node.vals.push(val);
+            this.skip();
+            if (this.pos < this.len && this.src[this.pos] == ',') { this.advance(); }
+        }
+        return node;
+    }
+
+    private configNode parseValue() {
+        this.skip();
+        configNode node = new configNode();
+        if (this.pos >= this.len) { return node; }
+        char c = this.src[this.pos];
+        if (c == '{') { return this.parseObject(); }
+        if (c == '[') { return this.parseArray(); }
+        if (c == '"') {
+            node.kind = "string";
+            node.text = this.parseString();
+            return node;
+        }
+        string tok = this.parseBare();
+        if (tok == "true" || tok == "false") { node.kind = "bool"; }
+        else { node.kind = "number"; }
+        node.text = tok;
+        return node;
+    }
+
+    public configNode parseDocument() {
+        return this.parseValue();
+    }
+}
+
+// Distinct names: the base EML module also exports `parse` and `load`, and a
+// bare same-name same-arity call binds the last declaration on the bootstrap
+// compiler. Qualifying at the call site is not enough.
+// Fills a caller-owned node; production code must avoid reading fields off a
+// class returned by a cross-module free function (bootstrap compiler bug).
+public void parseConfigInto(configNode target, string text) {
+    configParser parser = new configParser(text);
+    configNode parsed = parser.parseDocument();
+    target.kind = parsed.kind;
+    target.text = parsed.text;
+    target.keys = parsed.keys;
+    target.vals = parsed.vals;
+}
+
+public configNode parseConfigText(string text) {
+    configNode result = new configNode();
+    parseConfigInto(result, text);
+    return result;
+}
+
+public configNode loadConfigFile(string path) {
+    return parseConfigText(fs.readString(path));
+}

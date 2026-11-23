@@ -1,0 +1,204 @@
+import * from config;
+
+mod export site;
+
+// Site configuration, read from the site's own `.srp` manifest.
+//
+// A site manifest carries build facts (name, entry, sources, output) and the
+// settings Tarantula serves with (domain, port, public, routes, ...). Only
+// Tarantula reads the web keys; theSilver compilers ignore keys they do not
+// know. Keeping both in one file was an owner decision (SPEC §16.5), so no
+// second config format exists.
+//
+// Everything here is typed. `routeConfig.type` keeps the owner's packed
+// spelling ("POST|GET|DELETE", "*") and also accepts a list of method names,
+// which resolves to the same uppercase set (SPEC §16.4).
+
+class routeConfig {
+    public string path;
+    public string type;
+    public string logic;
+    public bool isPublic;
+    public string upstream;
+    public string[] methods;
+    public bool anyMethod;
+
+    construct {
+        this.path = "";
+        this.type = "";
+        this.logic = "";
+        this.isPublic = false;
+        this.upstream = "";
+        this.methods = [];
+        this.anyMethod = false;
+    }
+
+    private void addMethods(string packed) {
+        int start = 0;
+        for (int i = 0; i <= packed.length; i++) {
+            if (i == packed.length || packed[i] == '|') {
+                string part = packed.substr(start);
+                part = part.substr(0, i - start).toUpper();
+                if (part.length > 0) { this.methods.push(part); }
+                start = i + 1;
+            }
+        }
+    }
+
+    public void fromNode(configNode node) {
+        this.path = node.field("path").stringValue();
+        this.type = node.field("type").stringValue();
+        this.logic = node.field("logic").stringValue();
+        this.isPublic = node.field("public").boolValue(false);
+        this.upstream = node.field("upstream").stringValue();
+
+        configNode typeNode = node.field("type");
+        if (typeNode.kind == "array") {
+            for (int i = 0; i < typeNode.vals.length; i++) {
+                string m = typeNode.vals[i].stringValue().toUpper();
+                if (m.length > 0) { this.methods.push(m); }
+            }
+        } else {
+            if (this.type == "*") { this.anyMethod = true; }
+            else { this.addMethods(this.type); }
+        }
+        if (this.methods.length == 0) { this.anyMethod = true; }
+    }
+
+    public bool allows(string method) {
+        if (this.anyMethod) { return true; }
+        string upper = method.toUpper();
+        for (int i = 0; i < this.methods.length; i++) {
+            if (this.methods[i] == upper) { return true; }
+        }
+        return false;
+    }
+}
+
+class siteConfig {
+    public string file;
+    public string root;
+    public string domain;
+    public int port;
+    public string publicDir;
+    public string cacheDir;
+    public bool autoServeEml;
+    public bool etag;
+    public bool ranges;
+    public routeConfig[] routes;
+
+    construct {
+        this.file = "";
+        this.root = "";
+        this.domain = "localhost";
+        this.port = 8080;
+        this.publicDir = "public";
+        this.cacheDir = "cache";
+        this.autoServeEml = true;
+        this.etag = true;
+        this.ranges = true;
+        this.routes = [];
+    }
+
+    // Copies into the module singleton. Module-level values are read-only on
+    // both core compilers, so the driver fills a global instance through this
+    // method instead of assigning the global itself (the http_server module
+    // uses the same `theServer` pattern).
+    public void adopt(siteConfig other) {
+        this.file = other.file;
+        this.root = other.root;
+        this.domain = other.domain;
+        this.port = other.port;
+        this.publicDir = other.publicDir;
+        this.cacheDir = other.cacheDir;
+        this.autoServeEml = other.autoServeEml;
+        this.etag = other.etag;
+        this.ranges = other.ranges;
+        this.routes = other.routes;
+    }
+
+    public routeConfig findRoute(string urlPath, string method) {
+        for (int i = 0; i < this.routes.length; i++) {
+            routeConfig r = this.routes[i];
+            if (r.path == urlPath && r.allows(method)) { return r; }
+        }
+        routeConfig empty = new routeConfig();
+        return empty;
+    }
+
+    public string allowHeader(string urlPath) {
+        string[] verbs = [];
+        for (int i = 0; i < this.routes.length; i++) {
+            routeConfig r = this.routes[i];
+            if (r.path != urlPath) { continue; }
+            if (r.anyMethod) {
+                return "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
+            }
+            for (int j = 0; j < r.methods.length; j++) {
+                bool seen = false;
+                for (int k = 0; k < verbs.length; k++) {
+                    if (verbs[k] == r.methods[j]) { seen = true; }
+                }
+                if (!seen) { verbs.push(r.methods[j]); }
+            }
+        }
+        return verbs.join(", ");
+    }
+}
+
+private string joinPath(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+public string resolvePath(siteConfig cfg, string relative) {
+    return joinPath(cfg.root, relative);
+}
+
+public string publicPath(siteConfig cfg) {
+    return resolvePath(cfg, cfg.publicDir);
+}
+
+// Fills a caller-owned instance. The bootstrap compiler mis-indexes fields on
+// a class returned by a cross-module free function, so production code uses
+// this form; `read` remains as a convenience for tests and probing.
+public void readInto(siteConfig cfg, string manifestFile) {
+    configNode doc = config.loadConfigFile(manifestFile);
+    cfg.file = manifestFile;
+    cfg.root = parentDir(manifestFile);
+    cfg.domain = doc.field("domain").stringValue();
+    if (cfg.domain.length == 0) { cfg.domain = "localhost"; }
+    cfg.port = doc.field("port").intValue(8080);
+    cfg.publicDir = doc.field("public").stringValue();
+    if (cfg.publicDir.length == 0) { cfg.publicDir = "public"; }
+    cfg.cacheDir = doc.field("cache").stringValue();
+    if (cfg.cacheDir.length == 0) { cfg.cacheDir = "cache"; }
+    cfg.autoServeEml = doc.field("auto_serve_eml").boolValue(true);
+    cfg.etag = doc.field("etag").boolValue(true);
+    cfg.ranges = doc.field("ranges").boolValue(true);
+
+    configNode[] entries = doc.field("routes").vals;
+    for (int i = 0; i < entries.length; i++) {
+        routeConfig r = new routeConfig();
+        r.fromNode(entries[i]);
+        cfg.routes.push(r);
+    }
+}
+
+public siteConfig read(string manifestFile) {
+    siteConfig cfg = new siteConfig();
+    readInto(cfg, manifestFile);
+    return cfg;
+}
+
+private string parentDir(string file) {
+    int last = -1;
+    for (int i = 0; i < file.length; i++) {
+        if (file[i] == '/' || file[i] == '\\') { last = i; }
+    }
+    if (last < 0) { return "."; }
+    return file.substr(0, last);
+}

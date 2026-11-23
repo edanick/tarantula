@@ -1,0 +1,40 @@
+import * from router;
+import * from site;
+
+// Checks URL cleaning, exact routes, :segment capture, wildcard capture and
+// the distinction between "path matched" and "method matched".
+public void checkRouterMatching() {
+    string clean = router.cleanPath("/post/new?id=7/");
+    if (clean != "post/new") { exit(60); }
+    if (router.cleanPath("/") != "") { exit(61); }
+
+    siteConfig cfg = new siteConfig();
+    routeConfig post = new routeConfig();
+    post.path = "post/:id";
+    post.methods.push("GET");
+    cfg.routes.push(post);
+    routeConfig files = new routeConfig();
+    files.path = "files/*rest";
+    files.anyMethod = true;
+    cfg.routes.push(files);
+
+    routeMatch hit = new routeMatch();
+    router.matchRouteInto(cfg.routes, "/post/42", "GET", hit);
+    if (!hit.matched) { exit(62); }
+    if (hit.paramNames.length != 1) { exit(63); }
+    if (hit.paramValues[0] != "42") { exit(64); }
+
+    routeMatch wrongVerb = new routeMatch();
+    router.matchRouteInto(cfg.routes, "/post/42", "DELETE", wrongVerb);
+    if (wrongVerb.matched) { exit(65); }
+    if (!wrongVerb.pathMatched) { exit(66); }
+
+    routeMatch wild = new routeMatch();
+    router.matchRouteInto(cfg.routes, "/files/a/b/c", "POST", wild);
+    if (!wild.matched) { exit(67); }
+    if (wild.paramValues[0] != "a/b/c") { exit(68); }
+
+    routeMatch miss = new routeMatch();
+    router.matchRouteInto(cfg.routes, "/nothing", "GET", miss);
+    if (miss.matched || miss.pathMatched) { exit(69); }
+}

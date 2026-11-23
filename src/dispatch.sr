@@ -1,0 +1,106 @@
+import * from http_server;
+import * from site;
+import * from cache;
+import * from router;
+import * from assets;
+
+mod export dispatch;
+
+// Request lifecycle. The module singleton is filled once by `configure`
+// before the listener starts; the anonymous handler passed to http_server
+// cannot capture outer locals, so it only calls qualified functions here.
+
+private siteConfig currentSite = new siteConfig();
+private cacheStore currentCache = new cacheStore();
+
+public int configuredPort() {
+    return currentSite.port;
+}
+
+public void configure(string manifestFile) {
+    // A module-global instance must never be passed into a cross-module call:
+    // the bootstrap compiler faults on that shape. Read into a local, then
+    // copy into the globals with same-module methods (http_server's pattern).
+    siteConfig loadedSite = new siteConfig();
+    site.readInto(loadedSite, manifestFile);
+    currentSite.adopt(loadedSite);
+
+    cacheStore loadedCache = new cacheStore();
+    loadedCache.configure(cache.exeDirectory(), currentSite.domain);
+    currentCache.adopt(loadedCache);
+}
+
+private void sendAsset(response res, fileResult asset) {
+    string etag = asset.etag;
+    string clientEtag = http_server.requestHeader("If-None-Match");
+    if (currentSite.etag && etag.length > 0 && clientEtag == etag) {
+        res.status(304);
+        res.header("ETag", etag);
+        res.send("");
+        return;
+    }
+    res.status(200);
+    res.header("Content-Type", asset.mimeType);
+    res.header("ETag", etag);
+    res.header("Cache-Control", "public, max-age=0");
+    res.send(asset.body);
+}
+
+public void handle(request req, response res) {
+    string rawPath = req.path;
+    string method = req.method;
+    string clean = router.cleanPath(rawPath);
+
+    // Cross-module calls must receive caller-owned locals, never the module
+    // singletons (the bootstrap compiler faults on global instances crossing
+    // a module boundary). Copy the singletons into locals with same-module
+    // methods, then hand those out.
+    siteConfig localSite = new siteConfig();
+    localSite.adopt(currentSite);
+    cacheStore localCache = new cacheStore();
+    localCache.adopt(currentCache);
+
+    routeMatch routeFound = new routeMatch();
+    router.matchRouteInto(localSite.routes, rawPath, method, routeFound);
+
+    if (routeFound.matched) {
+        if (routeFound.target.isPublic) {
+            fileResult routed = new fileResult();
+            assets.resolveInto(localSite, localCache, clean, routed);
+            if (routed.present) { sendAsset(res, routed); return; }
+            res.status(404);
+            res.send("Not Found");
+            return;
+        }
+        // Handler logic is the server dialect's compiled tier (SPEC §15 step 2
+        // and step 3). The dialect front-end and bytecode interpreter are not
+        // part of this first slice; the route is matched and reported honestly
+        // rather than silently serving a file that was not configured.
+        res.status(501);
+        res.header("Content-Type", "text/plain");
+        res.send("Handler logic is not available in this build");
+        return;
+    }
+
+    if (routeFound.pathMatched) {
+        string allow = currentSite.allowHeader(clean);
+        res.status(405);
+        res.header("Allow", allow);
+        res.send("Method Not Allowed");
+        return;
+    }
+
+    fileResult asset = new fileResult();
+    assets.resolveInto(localSite, localCache, clean, asset);
+    if (asset.status == 403) {
+        res.status(403);
+        res.send("Forbidden");
+        return;
+    }
+    if (!asset.present) {
+        res.status(404);
+        res.send("Not Found");
+        return;
+    }
+    sendAsset(res, asset);
+}

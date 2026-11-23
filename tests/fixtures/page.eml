@@ -1,0 +1,24 @@
+component export my_custom_element (logic = "my_custom_element.sr") {
+    div {
+        button ();
+    }
+}
+
+import * from my_custom_element;
+
+server {
+    // server-side Silver, evaluated per request
+}
+
+page {
+    head {
+        title { My Title }
+        link ( rel = "stylesheet", href = "style.css");
+    }
+    body {
+        script ( src = "abc.js");
+        div {
+            Hello from a page
+        }
+    }
+}

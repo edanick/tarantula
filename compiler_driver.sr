@@ -1,0 +1,26 @@
+import * from http_server;
+import * from dispatch;
+
+// Tarantula entry point.
+//
+//   tarantula.exe                  serves ./main.srp
+//   tarantula.exe sites/shop.srp   serves the named site manifest
+//
+// The site manifest is both the build manifest and the site configuration
+// (owner decision, SPEC §16.5). Configuration happens before the listener
+// starts; the anonymous handler captures nothing and reaches the request
+// lifecycle only through module-qualified calls.
+
+void main() {
+    string siteFile = "main.srp";
+    if (cargs.length > 1) { siteFile = cargs[1]; }
+
+    dispatch.configure(siteFile);
+    int port = dispatch.configuredPort();
+
+    http_server.serve(port, (void () {
+        var req = new request(http_server.currentRaw());
+        var res = new response(http_server.currentSocket());
+        dispatch.handle(req, res);
+    }));
+}

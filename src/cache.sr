@@ -1,0 +1,136 @@
+import * from fs;
+import * from hash;
+
+mod export cache;
+
+// Artifact cache next to the running executable:
+//
+//   <exe dir>/cache/<site domain>/pages|client|components|server
+//
+// Invalidation follows SPEC §9.2: a cached artifact is reused only when the
+// source still has the recorded size and FNV-1 hash. Size is the cheap first
+// check; FNV-1 is the arbiter, so a touch or a same-content rewrite does not
+// rebuild anything. (The core exposes no file mtime to Silver source, so the
+// mtime probe is represented by the byte size and the hash is always
+// recomputed. This keeps the contract's real requirement: rebuild only when
+// the bytes really changed.)
+//
+// One record per artifact: a text file holding `hash|size`. Records are data,
+// never code, and never hold a secret.
+
+class cacheRecord {
+    public string hash;
+    public int size;
+    public bool valid;
+
+    construct {
+        this.hash = "";
+        this.size = -1;
+        this.valid = false;
+    }
+}
+
+class cacheStore {
+    public string root;
+    public string pagesDir;
+    public string clientDir;
+    public string componentsDir;
+    public string serverDir;
+
+    construct {
+        this.root = "";
+        this.pagesDir = "";
+        this.clientDir = "";
+        this.componentsDir = "";
+        this.serverDir = "";
+    }
+
+    public void configure(string baseDir, string domain) {
+        this.root = join(baseDir, join("cache", domain));
+        this.pagesDir = join(this.root, "pages");
+        this.clientDir = join(this.root, "client");
+        this.componentsDir = join(this.root, "components");
+        this.serverDir = join(this.root, "server");
+        fs.createDir(this.root);
+        fs.createDir(this.pagesDir);
+        fs.createDir(this.clientDir);
+        fs.createDir(this.componentsDir);
+        fs.createDir(this.serverDir);
+    }
+
+    public string recordPath(string dir, string key) {
+        return join(dir, key + ".record");
+    }
+
+    public string artifactPath(string dir, string key) {
+        return join(dir, key);
+    }
+
+    public void adopt(cacheStore other) {
+        this.root = other.root;
+        this.pagesDir = other.pagesDir;
+        this.clientDir = other.clientDir;
+        this.componentsDir = other.componentsDir;
+        this.serverDir = other.serverDir;
+    }
+}
+
+private string join(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+public string exeDirectory() {
+    if (cargs.length == 0) { return "."; }
+    string program = cargs[0];
+    int last = -1;
+    for (int i = 0; i < program.length; i++) {
+        if (program[i] == '/' || program[i] == '\\') { last = i; }
+    }
+    if (last < 0) { return "."; }
+    return program.substr(0, last);
+}
+
+public cacheRecord readRecord(string path) {
+    cacheRecord record = new cacheRecord();
+    string text = fs.readString(path);
+    if (text.length == 0) { return record; }
+    int bar = -1;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '|') { bar = i; break; }
+    }
+    if (bar < 1) { return record; }
+    string h = text.substr(0, bar);
+    string s = text.substr(bar + 1).trim();
+    if (s.length == 0) { return record; }
+    record.hash = h;
+    record.size = (int)s;
+    record.valid = true;
+    return record;
+}
+
+public void writeRecord(string path, string sourceHash, int sourceSize) {
+    fs.writeString(path, sourceHash + "|" + (string)sourceSize);
+}
+
+public string sourceHash(string sourcePath) {
+    return (string)hash.fnv1File(sourcePath);
+}
+
+public bool isFresh(string sourcePath, string recordPath) {
+    string content = fs.readString(sourcePath);
+    string currentHash = (string)hash.fnv1(content);
+    cacheRecord record = readRecord(recordPath);
+    if (!record.valid) { return false; }
+    if (record.size != content.length) { return false; }
+    if (record.hash != currentHash) { return false; }
+    return true;
+}
+
+public void recordSource(string sourcePath, string recordPath) {
+    string content = fs.readString(sourcePath);
+    writeRecord(recordPath, (string)hash.fnv1(content), content.length);
+}
