@@ -1,4 +1,5 @@
 import * from config;
+import * from errors;
 
 mod export site;
 
@@ -100,6 +101,14 @@ class siteConfig {
     public bool corsEnabled;
     public bool tlsConfigured;
 
+    // Error handling (SPEC §11). `error_pages` maps a status-code string to a
+    // file path; the loader fills caller-owned parallel arrays once at config
+    // time. `error_route` is the optional site path of a 5xx handler — parsed
+    // and carried here, with the bounded dispatch hook documented in
+    // docs/server/08. errors and status codes.md.
+    public errorPages errorPageData;
+    public string errorRoute;
+
     construct {
         this.file = "";
         this.root = "";
@@ -119,6 +128,8 @@ class siteConfig {
         this.corsCredentials = false;
         this.corsEnabled = false;
         this.tlsConfigured = false;
+        this.errorPageData = new errorPages();
+        this.errorRoute = "";
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -144,6 +155,8 @@ class siteConfig {
         this.corsCredentials = other.corsCredentials;
         this.corsEnabled = other.corsEnabled;
         this.tlsConfigured = other.tlsConfigured;
+        this.errorPageData.adopt(other.errorPageData);
+        this.errorRoute = other.errorRoute;
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -288,6 +301,15 @@ public void readInto(siteConfig cfg, string manifestFile) {
     cfg.tlsConfigured = doc.field("tls").kind == "object";
     readSecurityHeaders(cfg, doc.field("security_headers"));
     readCors(cfg, doc.field("cors"));
+
+    // Error handling: a bounded optional 5xx handler path plus the configured
+    // error pages. Files resolve against the site root and are read once here,
+    // not per request; a missing file falls back in errors.loadPageInto.
+    cfg.errorRoute = doc.field("error_route").stringValue();
+    if (cfg.errorRoute.length > 1024) { cfg.errorRoute = ""; }
+    errorPages loadedPages = new errorPages();
+    errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
+    cfg.errorPageData.adopt(loadedPages);
 
     configNode[] entries = doc.field("routes").vals;
     for (int i = 0; i < entries.length; i++) {

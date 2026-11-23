@@ -1,0 +1,8 @@
+mod export error_handler;
+
+// Live smoke for the optional error route: a bounded 5xx body hook. The
+// interpreter runs this against a probe response, so only the send body is
+// reused; the status stays the 5xx dispatch chose.
+public void handle() {
+    response.send("CUSTOM 500 PAGE");
+}

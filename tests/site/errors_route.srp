@@ -1,0 +1,14 @@
+{
+    name: "errors_route_site",
+    domain: "localhost",
+    port: 18088,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    error_pages: { "404": "pages/notfound.html" },
+    error_route: "error_handler.sr",
+    routes: [
+        { path: "nologic", type: "GET" }
+    ],
+    output: "errors_route_site.exe"
+}

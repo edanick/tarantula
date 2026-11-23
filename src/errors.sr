@@ -1,0 +1,173 @@
+import * from fs;
+import * from config;
+
+mod export errors;
+
+// Configurable error pages and safe 4xx/5xx bodies (SPEC §11).
+//
+// One home for three things: the standard reason-phrase table, the safe
+// default error body, and the loader for site-configured error pages. Nothing
+// here reads a request, a socket, a session or a config value into a body —
+// the default body is a fixed string built only from a numeric status code.
+// A configured page is read from a file the site owner named, bounded to
+// 64 KiB; a missing, unsafe or unreadable file falls back to the default.
+//
+// A pre-existing core limitation is deliberately NOT changed: std
+// `response.status(n)` knows reason phrases only for 404/500/405/301, so a
+// 403 still renders as "403 OK" and a 501 as "501 OK". `reasonPhrase` below is
+// exposed for docs and tests; it does not rewrite the wire status line.
+// The core std module is not touched by Tarantula.
+//
+// Every export takes a primitive or a caller-owned instance. `errorPages` is
+// a pair of caller-owned parallel arrays, never a class returned across a
+// module boundary and never a module global.
+
+class errorPages {
+    public string[] codes;
+    public string[] bodies;
+
+    construct {
+        this.codes = [];
+        this.bodies = [];
+    }
+
+    // Same-module copy: dispatch copies its site's pages into a local before
+    // calling bodyFor, so no instance field of a module global crosses a
+    // module boundary.
+    public void adopt(errorPages other) {
+        this.codes = other.codes;
+        this.bodies = other.bodies;
+    }
+}
+
+// The single phrase table. "" means "unknown" so both public helpers can pick
+// their own documented fallback without duplicating the list.
+private string phraseTable(int code) {
+    if (code == 200) { return "OK"; }
+    if (code == 201) { return "Created"; }
+    if (code == 204) { return "No Content"; }
+    if (code == 301) { return "Moved Permanently"; }
+    if (code == 302) { return "Found"; }
+    if (code == 304) { return "Not Modified"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 401) { return "Unauthorized"; }
+    if (code == 403) { return "Forbidden"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 405) { return "Method Not Allowed"; }
+    if (code == 406) { return "Not Acceptable"; }
+    if (code == 409) { return "Conflict"; }
+    if (code == 410) { return "Gone"; }
+    if (code == 413) { return "Payload Too Large"; }
+    if (code == 415) { return "Unsupported Media Type"; }
+    if (code == 422) { return "Unprocessable Content"; }
+    if (code == 429) { return "Too Many Requests"; }
+    if (code == 500) { return "Internal Server Error"; }
+    if (code == 501) { return "Not Implemented"; }
+    if (code == 502) { return "Bad Gateway"; }
+    if (code == 503) { return "Service Unavailable"; }
+    if (code == 504) { return "Gateway Timeout"; }
+    return "";
+}
+
+// Standard phrase for a known code; "OK" for anything else. Exposed for docs
+// and tests only: the std status setter is unchanged, so this is NOT what the
+// server writes on the wire.
+public string reasonPhrase(int code) {
+    string phrase = phraseTable(code);
+    if (phrase.length == 0) { return "OK"; }
+    return phrase;
+}
+
+// A short, safe default body. It contains only a numeric code and a fixed
+// phrase: no stack, no file path, no query, no secret and no config value.
+public string errorBody(int code) {
+    string phrase = phraseTable(code);
+    if (phrase.length == 0) { phrase = "Error"; }
+    return "<h1>" + (string)code + " " + phrase + "</h1>";
+}
+
+// Keys in `error_pages` are status-code strings. Only 1-4 digits are accepted
+// (and only a 100-599 code is useful); anything else is skipped, so a config
+// typo can never become a response body or a path component.
+private bool validCode(string code) {
+    if (code.length < 1 || code.length > 4) { return false; }
+    for (int i = 0; i < code.length; i++) {
+        char c = code[i];
+        if (c < '0' || c > '9') { return false; }
+    }
+    int value = (int)code;
+    if (value < 100 || value > 599) { return false; }
+    return true;
+}
+
+// Config paths are site-owner data, but still bounded and still forbidden from
+// escaping the site root: no absolute path, no drive, no wildcard, no "..".
+private string pagePath(string siteRoot, string relative) {
+    if (relative.length == 0 || relative.length > 512) { return ""; }
+    if (relative[0] == '/' || relative[0] == '\\') { return ""; }
+    if (relative.indexOf("..") >= 0) { return ""; }
+    for (int i = 0; i < relative.length; i++) {
+        char c = relative[i];
+        if (c == ':' || c == '*' || c == '?') { return ""; }
+    }
+    if (siteRoot.length == 0) { return relative; }
+    string tail = siteRoot.substr(siteRoot.length - 1);
+    if (tail == "/" || tail == "\\") { return siteRoot + relative; }
+    return siteRoot + "/" + relative;
+}
+
+private int maxPageBytes() {
+    return 65536;
+}
+
+// Portable bounded read. `fs.file.size` exists only in the self-host std, so
+// it faults at runtime in a Rust-built server; `fs.read` is present in both.
+// The byte buffer is checked before it is materialized into a string, and an
+// empty or oversized file returns "" so loadPageInto stores the safe default.
+private string readBounded(string path) {
+    byte[] raw = fs.read(path);
+    if (raw.length == 0 || raw.length > maxPageBytes()) { return ""; }
+    string[] parts = [];
+    for (int i = 0; i < raw.length; i++) {
+        parts.push((string)char(raw[i]));
+    }
+    return parts.join("");
+}
+
+// Reads the `error_pages` object from a site manifest into caller-owned
+// parallel arrays. At most 32 entries, each file at most 64 KiB. A missing or
+// unsafe path, or an unreadable/empty file, stores the safe default body
+// instead — the code key is still recorded so bodyFor can find it.
+public void loadPageInto(errorPages result, string siteRoot, configNode pagesNode) {
+    result.codes = [];
+    result.bodies = [];
+    if (pagesNode.kind != "object") { return; }
+    int count = pagesNode.keys.length;
+    if (count > 32) { count = 32; }
+    if (pagesNode.vals.length < count) { count = pagesNode.vals.length; }
+    for (int i = 0; i < count; i++) {
+        string code = pagesNode.keys[i];
+        if (!validCode(code)) { continue; }
+        string full = pagePath(siteRoot, pagesNode.vals[i].stringValue());
+        string body = "";
+        if (full.length > 0 && fs.exists(full)) { body = readBounded(full); }
+        if (body.length == 0) { body = errorBody((int)code); }
+        result.codes.push(code);
+        result.bodies.push(body);
+    }
+}
+
+// Configured body for a code, else the safe default. The parallel arrays are
+// bounded by loadPageInto; the length check also keeps a hand-built instance
+// from reading past either array.
+public string bodyFor(errorPages pages, int code) {
+    string key = (string)code;
+    int count = pages.codes.length;
+    if (pages.bodies.length < count) { count = pages.bodies.length; }
+    for (int i = 0; i < count; i++) {
+        if (pages.codes[i] == key && pages.bodies[i].length > 0) {
+            return pages.bodies[i];
+        }
+    }
+    return errorBody(code);
+}

@@ -14,10 +14,12 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §4.2 / §11 — request values | **One primitive-in/primitive-out helper module plus value expressions in the existing interpreter.** `src/request.sr` owns percent-decoding and the shared pair scanner; `request.query`, `request.form` and `request.header` are values in the already-supported statements, not new statement forms. Multipart, JSON bodies and string concatenation stay out of scope. | `src/request.sr`; `src/handler.sr` → `executeInto`; `src/dispatch.sr` |
 | §7 / §11 — `cors` | **A site-level exact allow-list, answered before routing.** `cors` lives in the site manifest with `origins`, `methods`, `headers` and `credentials`; no key means no CORS headers (never `*`). An `OPTIONS` with `Origin` and `Access-Control-Request-Method` is short-circuited by the server (`204`/`403`). Per-route policy is deliberately not added. | `src/site.sr` → `readCors`; `src/security.sr` → `handlePreflightInto`/`applyInto`; `src/dispatch.sr` → `handle` |
 | §7 / §12 — `security_headers` | **A fixed default set plus config overrides, applied to every response.** CSP, `X-Content-Type-Options`, framing and referrer policy are always emitted; a configured key replaces the default of that name and extra keys are added. HSTS is emitted only when a `tls` object is present. TLS termination itself is still out of scope. | `src/site.sr` → `readSecurityHeaders`; `src/security.sr` → `applyInto`; `src/dispatch.sr` → `handle` |
+| §11 — error handling | **Safe static bodies plus site-configured pages, with a bounded 5xx body hook.** `error_pages` maps a code string to a bounded file read at config time; missing files fall back to a fixed safe body. `error_route` is an optional handler path used only for the 5xx dispatch emits today (`501`), interpreted against a probe response so only its body is reused. No JSON error shape, content negotiation, exception catcher or core std change. | `src/errors.sr` → `reasonPhrase`/`errorBody`/`loadPageInto`/`bodyFor`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `handle`/`sendServerError` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
-dialect, the bytecode tier, TLS, and the rest of the features in §11 are
-**not** part of this slice. The `state` keyword is implemented with the
+dialect, the bytecode tier and TLS are **not** part of this slice, and only the
+error-handling part of §11 listed in the table above is implemented. The
+`state` keyword is implemented with the
 bounded subset documented in [the state page](<server/06. state.md>): typed
 `int`/`string`/`bool` slots, one per session, with literal initializers and
 write-backs at return points. Handler **invocation is now implemented** as a
@@ -31,10 +33,12 @@ handling in handlers, JSON bodies, multipart uploads and a bytecode tier remain
 deliberately unimplemented; the exact executed subset is listed in
 [a handler file](<server/01. a handler file.md>). Security response headers and
 CORS are now implemented as described above, including the preflight
-short-circuit. The `tls` key remains a **configuration flag only**: HSTS is
+short-circuit. Error handling is now implemented as described above: safe
+default 4xx/5xx bodies, bounded site-configured error pages and a bounded 5xx
+body hook. The `tls` key remains a **configuration flag only**: HSTS is
 emitted when it is present, but there is no TLS listener, certificate load or
-handshake. Rate limiting, request ids, metrics and the client dialect are still
-out of scope.
+handshake. Rate limiting, request ids, metrics, JSON error bodies and the
+client dialect are still out of scope.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -58,7 +62,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The six test binaries pin their own order; see the comment in
+  sets. The eight test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -86,7 +90,7 @@ These are not owner decisions; they are facts a reader needs to know.
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
   three manifests are unchanged. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all seven manifests, including the
+  modules from a `tests/` entry (it fails on all eight manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -99,8 +103,21 @@ These are not owner decisions; they are facts a reader needs to know.
   headermap lowercases a name on storage and capitalizes only its first letter
   on serialize, so the raw response spells `Content-security-policy`. The std
   `response.status(n)` knows only 404/500/405/301, so a refused preflight is
-  rendered as `403 OK`. Neither core module is modified; HTTP names are
-  case-insensitive and the numeric status is correct.
+  rendered as `403 OK` and a missing-logic route as `501 OK`. Neither core
+  module is modified; HTTP names are case-insensitive and the numeric status
+  is correct. `errors.reasonPhrase` is a docs/tests table only — it never
+  rewrites the status line.
+- **Error pages cross no module boundary badly.** `src/errors.sr` exports only
+  primitives and caller-owned instances: `errorPages` is a pair of parallel
+  arrays filled by `loadPageInto` and copied into a dispatch local with its
+  own `adopt`. `bodyFor` never sees a module-global instance. The error route
+  is interpreted against a `response(-1)` probe, so only its `lastBody` is
+  reused and it cannot write a second wire response.
+- **Portable bounded file reads.** `fs.file.size` exists in the self-host std
+  but **not** in the Rust std; a Rust-built server faults at startup when it
+  calls it. `errors.readBounded` uses `fs.read`, checks `raw.length` before
+  materializing a string, and caps a configured page at 64 KiB. Both servers
+  were built and smoke-tested with a real `error_pages` file.
 - **Module globals are read-only.** A primitive counter cannot be assigned to
   a global; `src/handler.sr` keeps its unsupported-line counter in a global
   *instance* and mutates it through a method (the `session.sr`/`http_server.sr`

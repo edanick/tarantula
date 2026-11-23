@@ -1,0 +1,148 @@
+import * from fs;
+import * from config;
+import * from site;
+import * from errors;
+import * from security;
+import * from http_server;
+
+// Error pages, safe default bodies and the preflight regression. A new binary
+// (tests8.srp) keeps the module set small: the bootstrap compiler faults at
+// startup when every concern is linked into one executable.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+private string customPage() {
+    return "<html><body>Custom not found page</body></html>";
+}
+
+public void checkReasonPhrases() {
+    int[] codes = [200, 201, 204, 301, 302, 304, 400, 401, 403, 404,
+                   405, 406, 409, 410, 413, 415, 422, 429, 500, 501,
+                   502, 503, 504];
+    string[] phrases = ["OK", "Created", "No Content", "Moved Permanently",
+                        "Found", "Not Modified", "Bad Request", "Unauthorized",
+                        "Forbidden", "Not Found", "Method Not Allowed",
+                        "Not Acceptable", "Conflict", "Gone", "Payload Too Large",
+                        "Unsupported Media Type", "Unprocessable Content",
+                        "Too Many Requests", "Internal Server Error",
+                        "Not Implemented", "Bad Gateway", "Service Unavailable",
+                        "Gateway Timeout"];
+    expect(codes.length == phrases.length, 1);
+    for (int i = 0; i < codes.length; i++) {
+        expect(errors.reasonPhrase(codes[i]) == phrases[i], 100 + i);
+    }
+    // Unknown codes use the documented fallback without inventing a phrase.
+    expect(errors.reasonPhrase(418) == "OK", 2);
+    expect(errors.reasonPhrase(599) == "OK", 3);
+    printline("error reason phrase checks ok");
+}
+
+public void checkDefaultBodies() {
+    int[] codes = [400, 401, 403, 404, 405, 410, 413, 415, 422, 429,
+                   500, 501, 502, 503, 504];
+    for (int i = 0; i < codes.length; i++) {
+        string body = errors.errorBody(codes[i]);
+        expect(body == "<h1>" + (string)codes[i] + " "
+            + errors.reasonPhrase(codes[i]) + "</h1>", 200 + i);
+        // A default body carries no internal detail of any kind.
+        expect(!body.contains("C:"), 300);
+        expect(!body.contains("tests/"), 301);
+        expect(!body.contains("secret"), 302);
+        expect(!body.contains("stack"), 303);
+        expect(!body.contains("/home"), 304);
+        expect(!body.contains("Exception"), 305);
+    }
+    expect(errors.errorBody(404) == "<h1>404 Not Found</h1>", 306);
+    expect(errors.errorBody(599) == "<h1>599 Error</h1>", 307);
+    printline("error default body checks ok");
+}
+
+public void checkConfiguredPages() {
+    fs.createDir("tests/output");
+    fs.writeString("tests/output/error_404.html", customPage());
+    string manifest = configFile("error_pages.cfg",
+        "{ error_route: \"errors_handler.sr\", error_pages: { "
+        + "\"404\": \"error_404.html\", \"500\": \"missing_page.html\", "
+        + "\"BAD\": \"error_404.html\" } }");
+
+    siteConfig cfg = new siteConfig();
+    site.readInto(cfg, manifest);
+    expect(cfg.errorRoute == "errors_handler.sr", 400);
+    // Only numeric 100-599 keys are accepted; "BAD" is skipped.
+    expect(cfg.errorPageData.codes.length == 2, 401);
+    expect(cfg.errorPageData.bodies.length == 2, 402);
+    expect(errors.bodyFor(cfg.errorPageData, 404) == customPage(), 403);
+
+    // A configured key overrides the default; an unconfigured one does not.
+    expect(errors.bodyFor(cfg.errorPageData, 403) == errors.errorBody(403), 404);
+    expect(errors.bodyFor(cfg.errorPageData, 405) == errors.errorBody(405), 405);
+    // The 500 file does not exist, so the safe default is stored for it.
+    expect(errors.bodyFor(cfg.errorPageData, 500) == errors.errorBody(500), 406);
+
+    // adopt() is what dispatch uses to copy its module singleton; the new
+    // fields must survive that copy.
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(cfg);
+    expect(adopted.errorRoute == "errors_handler.sr", 407);
+    errorPages pages = new errorPages();
+    pages.adopt(adopted.errorPageData);
+    expect(errors.bodyFor(pages, 404) == customPage(), 408);
+    expect(errors.bodyFor(pages, 500) == errors.errorBody(500), 409);
+    printline("configured error page checks ok");
+}
+
+public void checkDirectLoadAndBounds() {
+    fs.createDir("tests/output");
+    fs.writeString("tests/output/error_big.html", "");
+    configNode node = new configNode();
+    string text = "{ \"404\": \"error_404.html\", \"410\": \"error_big.html\", "
+        + "\"../escape\": \"error_404.html\", \"403\": \"/absolute.html\", "
+        + "\"999\": \"error_404.html\" }";
+    config.parseConfigInto(node, text);
+
+    errorPages pages = new errorPages();
+    errors.loadPageInto(pages, "tests/output", node);
+    // Valid keys are 404, 410 (empty file) and 403 (unsafe path). The
+    // traversal key and the out-of-range 999 are skipped entirely.
+    expect(pages.codes.length == 3, 410);
+    expect(errors.bodyFor(pages, 404) == customPage(), 411);
+    expect(errors.bodyFor(pages, 410) == errors.errorBody(410), 412);
+    expect(errors.bodyFor(pages, 403) == errors.errorBody(403), 413);
+    expect(errors.bodyFor(pages, 999) == errors.errorBody(999), 416);
+
+    configNode absent = new configNode();
+    errorPages empty = new errorPages();
+    errors.loadPageInto(empty, "tests/output", absent);
+    expect(empty.codes.length == 0, 414);
+    expect(errors.bodyFor(empty, 404) == errors.errorBody(404), 415);
+    printline("error page loading and bounds checks ok");
+}
+
+public void checkPreflightRegression() {
+    siteConfig corsCfg = new siteConfig();
+    site.readInto(corsCfg, configFile("error_cors.cfg",
+        "{ cors: { origins: [\"https://a.com\"] }, "
+        + "error_pages: { \"404\": \"error_404.html\" } }"));
+
+    response allowed = new response(-1);
+    expect(security.handlePreflightInto(allowed, corsCfg, "OPTIONS",
+        "https://a.com", "GET"), 500);
+    expect(allowed.render("").contains("204"), 501);
+    response refused = new response(-1);
+    expect(security.handlePreflightInto(refused, corsCfg, "OPTIONS",
+        "https://a.com.evil.com", "GET"), 502);
+    expect(refused.render("").contains("403"), 503);
+    // Error-page configuration does not change preflight routing.
+    response ordinary = new response(-1);
+    expect(!security.handlePreflightInto(ordinary, corsCfg, "GET",
+        "https://a.com", "POST"), 504);
+    printline("error/preflight regression checks ok");
+}

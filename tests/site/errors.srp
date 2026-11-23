@@ -1,0 +1,14 @@
+{
+    name: "errors_site",
+    domain: "localhost",
+    port: 18087,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    error_pages: { "404": "pages/notfound.html" },
+    routes: [
+        { path: "register", type: "POST|GET", logic: "register.sr" },
+        { path: "nologic", type: "GET" }
+    ],
+    output: "errors_site.exe"
+}

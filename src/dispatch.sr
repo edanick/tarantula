@@ -6,6 +6,7 @@ import * from assets;
 import * from session;
 import * from handler;
 import * from security;
+import * from errors;
 
 mod export dispatch;
 
@@ -67,6 +68,32 @@ private void sendAsset(response res, fileResult asset) {
     res.send(asset.body);
 }
 
+// A 5xx answer may use the site's configured error route. The handler is
+// interpreted against a probe response (socket -1), so it can never write a
+// second wire response; only its last send body is reused, and only when the
+// handler actually responded. Everything here is caller-owned/local. Bounds:
+// the route path is capped at 1024 characters in site.readInto and the handler
+// interpreter itself caps source at 2000/1000 lines and 64 locals. A handler
+// that fails to produce a body, or an unconfigured route, falls back to the
+// static safe body. This is intentionally narrow — it is a body hook for the
+// 501 path, not a general exception catcher (the dialect has no exceptions).
+private void sendServerError(response res, errorPages pages, siteConfig cfg,
+                             cacheStore store, request req, int code) {
+    if (cfg.errorRoute.length > 0) {
+        handlerProgram errorHandler = new handlerProgram();
+        handler.loadInto(errorHandler, cfg.root, store.serverDir, cfg.errorRoute);
+        response probe = new response(-1);
+        handler.executeInto(errorHandler, probe, req);
+        if (errorHandler.responded && errorHandler.lastBody.length > 0) {
+            res.status(code);
+            res.send(errorHandler.lastBody);
+            return;
+        }
+    }
+    res.status(code);
+    res.send(errors.bodyFor(pages, code));
+}
+
 public void handle(request req, response res) {
     // Every request gets a session before any response is written, including
     // 304/404/405 paths, so a first visit always receives its cookie. The
@@ -85,6 +112,10 @@ public void handle(request req, response res) {
     localSite.adopt(currentSite);
     cacheStore localCache = new cacheStore();
     localCache.adopt(currentCache);
+    // Error pages are copied into a caller-owned local; bodyFor never sees a
+    // module-global instance from another module.
+    errorPages pages = new errorPages();
+    pages.adopt(localSite.errorPageData);
 
     // CORS preflight is checked before routing and before any static file:
     // an allowed origin gets a 204 with the allow headers, a disallowed one a
@@ -112,7 +143,7 @@ public void handle(request req, response res) {
             assets.resolveInto(localSite, localCache, clean, routed);
             if (routed.present) { sendAsset(res, routed); return; }
             res.status(404);
-            res.send("Not Found");
+            res.send(errors.bodyFor(pages, 404));
             return;
         }
         // A matched logic route is executed by Tarantula's bounded server-
@@ -120,9 +151,9 @@ public void handle(request req, response res) {
         // cached and interpreted against this response. A non-public route
         // with no `logic` key has nothing to execute and is reported honestly.
         if (routeFound.target.logic.length == 0) {
-            res.status(501);
-            res.header("Content-Type", "text/plain");
-            res.send("Handler logic is not configured for this route");
+            // The only 5xx dispatch emits today; the optional error route is
+            // consulted here, with the safe static body as fallback.
+            sendServerError(res, pages, localSite, localCache, req, 501);
             return;
         }
         string wantedPath = handler.sourcePath(localSite.root, routeFound.target.logic);
@@ -147,7 +178,7 @@ public void handle(request req, response res) {
         string allow = currentSite.allowHeader(clean);
         res.status(405);
         res.header("Allow", allow);
-        res.send("Method Not Allowed");
+        res.send(errors.bodyFor(pages, 405));
         return;
     }
 
@@ -155,12 +186,12 @@ public void handle(request req, response res) {
     assets.resolveInto(localSite, localCache, clean, asset);
     if (asset.status == 403) {
         res.status(403);
-        res.send("Forbidden");
+        res.send(errors.bodyFor(pages, 403));
         return;
     }
     if (!asset.present) {
         res.status(404);
-        res.send("Not Found");
+        res.send(errors.bodyFor(pages, 404));
         return;
     }
     sendAsset(res, asset);
