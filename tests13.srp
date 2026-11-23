@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_ranges",
+    entry: "tests/range_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/range_tests.exe"
+}

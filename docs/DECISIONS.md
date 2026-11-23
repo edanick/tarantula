@@ -19,6 +19,7 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §11 — request ids | **A server-owned correlation id on every response and one bounded access line per request.** The site manifest carries `enabled`, `header`, `accept_incoming`, `log_file` and `log_enabled`; a safe inbound header is adopted only when opted in, otherwise 16 one-byte draws give a 32-hex id. `dispatch` begins the record before preflight/rate limiting and finishes exactly once through a private `routeRequest` status return, so `204`/`403`/`429`/`404`/`405`/`501`/handler answers all log with the same id. Std `log.sr`/`time.sr` are the model; their overwriting `toFile` is not used. No handler-facing `request.id()`, no id in error bodies, no spans or downstream propagation. | `src/tracing.sr` → `configureInto`/`beginInto`/`finishInto`/`headerName`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle`/`routeRequest` |
 | §11 — health checks | **Two server-owned probes, answered before rate limiting and routing.** The site manifest carries a `health` object with `enabled`, `live_path`, `ready_path`, `live_body`, `ready_body`, `ready_status` and `ready`; `src/health.sr` parses it once into `siteConfig.health` and exposes only primitive/caller-owned helpers. Liveness is always 200; readiness is 200 while ready and the configured `ready_status` (503 by convention) when not. `dispatch` answers after security headers and request id but before the counter store, so probes are never rate-limited while still carrying the standard headers, `Cache-Control: no-store`, a `Content-Type` chosen from the body, and one access line. `session.begin` still runs first, so a first-visit probe may carry a `Set-Cookie`. No dependency checks, metrics endpoint, TLS or client dialect. | `src/health.sr` → `configureHealthInto`/`isHealthPath`/`healthBody`/`healthStatus`/`isReady`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`routeRequest`/`answerHealth` |
 | §11 — metrics | **A fixed set of server-owned counters on a configured path, answered before rate limiting and never counting itself.** The site manifest carries a `metrics` object with `enabled`, `path`, `format` (`text`/`json`), `max_paths` and `per_path`; `src/metrics.sr` parses it once into `siteConfig.metrics` and exposes only primitive/caller-owned helpers. `dispatch` owns the one in-memory store, answers the path itself with security headers, request id, `Cache-Control: no-store` and a bounded fixed-format body, and records every other request exactly once at the end of `handle`. Scrapes are exempt from rate limiting and from the counters; health probes and preflights are counted. Counters are per process and reset on restart — no histograms, percentiles, Prometheus format, disk store, threads or distributed aggregation. | `src/metrics.sr` → `configureMetricsInto`/`isMetricsPath`/`metricPath`/`recordInto`/`snapshotInto`/`reset`/`renderMetrics`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle`/`routeRequest`/`answerMetrics` |
+| §7 / §11 — `ranges` | **One `bytes=` range per request, answered by the server for static files only.** The `ranges` site key defaults to `true`; `site.sr` parses and adopts it. In `dispatch.sendAsset` a matching `If-None-Match` still answers `304` first, then a valid range answers `206` with `Content-Range` and `Accept-Ranges: bytes`, an impossible range answers `416` with `bytes */<total>` and the safe error body, and a malformed or multi-range header is ignored so the full `200` is served. The body is a clamped span of the body string the server holds; the header is capped at 256 characters and every number at 2147483647. No multipart bodies, compression, TLS, handler ranges or client dialect. | `src/ranges.sr` → `parseRangeInto`/`isUnsatisfiable`/`rangeStatus`/`contentRange`/`sliceBody`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `sendAsset` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier and TLS are **not** part of this slice, and only the
@@ -53,7 +54,10 @@ are deliberately not rate-limited. Metrics are now implemented too: a bounded
 set of in-process counters and timings on a configured path, with the same
 headers and request id, exempt from rate limiting and from their own counters.
 JSON error bodies, quotas, distributed tracing and the client dialect are still
-out of scope.
+out of scope. Single-range partial content is now implemented too: static
+answers may return `206` or `416` with `Content-Range` and `Accept-Ranges`,
+while `304` keeps precedence and unparsable headers are treated as absent.
+Only one range per request is supported — there is no multipart answer.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -77,7 +81,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The ten test binaries pin their own order; see the comment in
+  sets. The thirteen test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -104,8 +108,8 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, and the new `tests12.srp` holds the metrics checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all twelve manifests, including the
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, `tests12.srp` holds the metrics checks, and the new `tests13.srp` holds the byte-range checks. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all thirteen manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -207,6 +211,18 @@ These are not owner decisions; they are facts a reader needs to know.
   consecutive live scrapes report identical totals. Health probes and
   preflights are real requests and are counted. The store is in memory per
   process — no disk, no shared state, no locks or background writers.
+- **Ranges cross no module boundary badly.** `src/ranges.sr` exports only
+  `rangeSpec` (filled by a caller through `parseRangeInto` or copied with its
+  own `adopt`) and primitives. `dispatch.sendAsset` receives a LOCAL copy of
+  `siteConfig` from `routeRequest`, so neither `currentSite` nor any other
+  module singleton crosses a boundary. Every private helper is prefixed
+  `range`/`ranges` (`rangeText`, `rangeDigits`, `rangeDashAt`,
+  `rangeMaxHeaderChars`, `rangeMaxValue`) for the same global-name reason as
+  the metrics helpers below. `rangeText` uses `substr(start)` then
+  `substr(0, count)`; the two-argument form disagrees between the compilers.
+  The 206/416 status lines read `206 OK`/`416 OK`, and `errors.errorBody(416)`
+  has no phrase entry, so its body is `<h1>416 Error</h1>` — neither core std
+  module is changed.
 - **Private helpers collide too.** `maxBodyChars()` in the new metrics module
   silently rebound the same-named 1024-character helper in `health.sr` on the
   self-host compiler, truncating health bodies at 8000 instead of 1024 and

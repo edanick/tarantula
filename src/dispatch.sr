@@ -12,6 +12,7 @@ import * from ratelimit;
 import * from time;
 import * from tracing;
 import * from metrics;
+import * from ranges;
 
 mod export dispatch;
 
@@ -127,15 +128,50 @@ public void configure(string manifestFile) {
     currentHandler.adopt(prepared);
 }
 
-private void sendAsset(response res, fileResult asset) {
+// Static responses only. The caller passes a LOCAL copy of the site config;
+// no module singleton is read here. `If-None-Match` is checked first, so a
+// current copy still answers 304 even when the request carries a Range.
+// Ranges are a single `bytes=...` span over the body string the server holds;
+// an unparsable header is ignored and the whole body is served as before.
+private void sendAsset(response res, fileResult asset, siteConfig cfg) {
+    bool rangesEnabled = cfg.ranges;
+    if (rangesEnabled) { res.header("Accept-Ranges", "bytes"); }
+
     string etag = asset.etag;
     string clientEtag = http_server.requestHeader("If-None-Match");
-    if (currentSite.etag && etag.length > 0 && clientEtag == etag) {
+    if (cfg.etag && etag.length > 0 && clientEtag == etag) {
         res.status(304);
         res.header("ETag", etag);
         res.send("");
         return;
     }
+
+    if (rangesEnabled) {
+        string rangeHeader = http_server.requestHeader("Range");
+        if (rangeHeader.length > 0) {
+            // Caller-owned spec: no cross-module class return is read here.
+            rangeSpec spec = new rangeSpec();
+            ranges.parseRangeInto(spec, rangeHeader, asset.body.length);
+            if (spec.valid) {
+                if (ranges.isUnsatisfiable(spec, asset.body.length)) {
+                    // std status(n) has no phrase for 416, so this renders
+                    // "416 OK"; the numeric status and header are correct.
+                    res.status(416);
+                    res.header("Content-Range", ranges.contentRange(spec, asset.body.length));
+                    res.send(errors.errorBody(416));
+                    return;
+                }
+                res.status(206);
+                res.header("Content-Range", ranges.contentRange(spec, asset.body.length));
+                res.header("Content-Type", asset.mimeType);
+                res.header("ETag", etag);
+                res.header("Cache-Control", "public, max-age=0");
+                res.send(ranges.sliceBody(asset.body, spec));
+                return;
+            }
+        }
+    }
+
     res.status(200);
     res.header("Content-Type", asset.mimeType);
     res.header("ETag", etag);
@@ -378,7 +414,7 @@ private int routeRequest(request req, response res, string clean, string rawPath
         if (routeFound.target.isPublic) {
             fileResult routed = new fileResult();
             assets.resolveInto(localSite, localCache, clean, routed);
-            if (routed.present) { sendAsset(res, routed); return statusOf(res); }
+            if (routed.present) { sendAsset(res, routed, localSite); return statusOf(res); }
             res.status(404);
             res.send(errors.bodyFor(pages, 404));
             return statusOf(res);
@@ -433,6 +469,6 @@ private int routeRequest(request req, response res, string clean, string rawPath
         res.send(errors.bodyFor(pages, 404));
         return statusOf(res);
     }
-    sendAsset(res, asset);
+    sendAsset(res, asset, localSite);
     return statusOf(res);
 }

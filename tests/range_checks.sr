@@ -1,0 +1,209 @@
+import * from fs;
+import * from site;
+import * from ranges;
+
+// Byte-range checks live in their own binary (tests13.srp). The bootstrap
+// compiler faults at startup when every concern is linked into one executable,
+// so this suite imports only fs, site and ranges.
+
+private void rangeExpect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string rangeConfigFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+private void rangeExpectInvalid(string header, int total) {
+    rangeSpec spec = new rangeSpec();
+    ranges.parseRangeInto(spec, header, total);
+    rangeExpect(!spec.valid, 900);
+    rangeExpect(spec.start == 0 && spec.end == 0, 901);
+    rangeExpect(!spec.isSuffix && spec.suffixLength == 0, 902);
+}
+
+public void checkSiteConfig() {
+    fs.createDir("tests/output");
+    siteConfig defaults = new siteConfig();
+    rangeExpect(defaults.ranges, 1);
+
+    siteConfig disabled = new siteConfig();
+    site.readInto(disabled, rangeConfigFile("ranges_disabled.cfg", "{ ranges: false }"));
+    rangeExpect(!disabled.ranges, 2);
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(disabled);
+    rangeExpect(!adopted.ranges, 3);
+
+    siteConfig enabled = new siteConfig();
+    site.readInto(enabled, rangeConfigFile("ranges_enabled.cfg", "{ ranges: true }"));
+    rangeExpect(enabled.ranges, 4);
+
+    siteConfig absent = new siteConfig();
+    site.readInto(absent, rangeConfigFile("ranges_absent.cfg", "{ domain: \"localhost\" }"));
+    rangeExpect(absent.ranges, 5);
+    printline("range config checks ok");
+}
+
+public void checkExplicitAndOpenEnded() {
+    string body = "abcdefghij";
+
+    rangeSpec exact = new rangeSpec();
+    ranges.parseRangeInto(exact, "bytes=2-5", body.length);
+    rangeExpect(exact.valid, 10);
+    rangeExpect(exact.start == 2 && exact.end == 5, 11);
+    rangeExpect(!exact.isSuffix, 12);
+    rangeExpect(ranges.contentRange(exact, body.length) == "bytes 2-5/10", 13);
+    rangeExpect(ranges.sliceBody(body, exact) == "cdef", 14);
+    rangeExpect(ranges.rangeStatus(exact, body.length) == 206, 15);
+    rangeExpect(!ranges.isUnsatisfiable(exact, body.length), 16);
+
+    rangeSpec whole = new rangeSpec();
+    ranges.parseRangeInto(whole, "bytes=0-9", body.length);
+    rangeExpect(whole.valid && whole.start == 0 && whole.end == 9, 17);
+    rangeExpect(ranges.contentRange(whole, body.length) == "bytes 0-9/10", 18);
+    rangeExpect(ranges.sliceBody(body, whole) == "abcdefghij", 19);
+
+    rangeSpec openEnd = new rangeSpec();
+    ranges.parseRangeInto(openEnd, "bytes=4-", body.length);
+    rangeExpect(openEnd.valid && openEnd.start == 4 && openEnd.end == 9, 20);
+    rangeExpect(ranges.contentRange(openEnd, body.length) == "bytes 4-9/10", 21);
+    rangeExpect(ranges.sliceBody(body, openEnd) == "efghij", 22);
+
+    rangeSpec single = new rangeSpec();
+    ranges.parseRangeInto(single, "bytes=9-9", body.length);
+    rangeExpect(single.valid && single.start == 9 && single.end == 9, 23);
+    rangeExpect(ranges.sliceBody(body, single) == "j", 24);
+
+    // Case-insensitive unit and optional whitespace are accepted.
+    rangeSpec spaced = new rangeSpec();
+    ranges.parseRangeInto(spaced, "  BYTES= 2 - 5 ", body.length);
+    rangeExpect(spaced.valid && spaced.start == 2 && spaced.end == 5, 25);
+    rangeExpect(ranges.sliceBody(body, spaced) == "cdef", 26);
+    printline("explicit and open-ended range checks ok");
+}
+
+public void checkSuffixAndClamping() {
+    string body = "abcdefghij";
+
+    rangeSpec suffix = new rangeSpec();
+    ranges.parseRangeInto(suffix, "bytes=-5", body.length);
+    rangeExpect(suffix.valid && suffix.isSuffix && suffix.suffixLength == 5, 30);
+    rangeExpect(suffix.start == 5 && suffix.end == 9, 31);
+    rangeExpect(ranges.contentRange(suffix, body.length) == "bytes 5-9/10", 32);
+    rangeExpect(ranges.sliceBody(body, suffix) == "fghij", 33);
+    rangeExpect(ranges.rangeStatus(suffix, body.length) == 206, 34);
+
+    rangeSpec oversizedSuffix = new rangeSpec();
+    ranges.parseRangeInto(oversizedSuffix, "bytes=-20", body.length);
+    rangeExpect(oversizedSuffix.valid && oversizedSuffix.isSuffix, 35);
+    rangeExpect(oversizedSuffix.start == 0 && oversizedSuffix.end == 9, 36);
+    rangeExpect(ranges.sliceBody(body, oversizedSuffix) == "abcdefghij", 37);
+
+    rangeSpec clampedEnd = new rangeSpec();
+    ranges.parseRangeInto(clampedEnd, "bytes=6-999", body.length);
+    rangeExpect(clampedEnd.valid && clampedEnd.start == 6 && clampedEnd.end == 9, 38);
+    rangeExpect(ranges.contentRange(clampedEnd, body.length) == "bytes 6-9/10", 39);
+    rangeExpect(ranges.sliceBody(body, clampedEnd) == "ghij", 40);
+
+    // The top of the bounded int range is accepted as a number but is
+    // unsatisfiable for this body; it must not wrap around.
+    rangeSpec bounded = new rangeSpec();
+    ranges.parseRangeInto(bounded, "bytes=2147483647-", body.length);
+    rangeExpect(bounded.valid && bounded.start == 2147483647, 41);
+    rangeExpect(ranges.isUnsatisfiable(bounded, body.length), 42);
+    rangeExpect(ranges.contentRange(bounded, body.length) == "bytes */10", 43);
+
+    // sliceBody also clamps against a body shorter than the one parsed.
+    rangeSpec elsewhere = new rangeSpec();
+    ranges.parseRangeInto(elsewhere, "bytes=90-99", 100);
+    rangeExpect(elsewhere.valid && !ranges.isUnsatisfiable(elsewhere, 100), 44);
+    rangeExpect(ranges.sliceBody(body, elsewhere) == "j", 45);
+    printline("suffix and clamping checks ok");
+}
+
+public void checkUnsatisfiable() {
+    string body = "abcdefghij";
+
+    rangeSpec pastEnd = new rangeSpec();
+    ranges.parseRangeInto(pastEnd, "bytes=10-", body.length);
+    rangeExpect(pastEnd.valid && pastEnd.start == 10, 50);
+    rangeExpect(ranges.isUnsatisfiable(pastEnd, body.length), 51);
+    rangeExpect(ranges.rangeStatus(pastEnd, body.length) == 416, 52);
+    rangeExpect(ranges.contentRange(pastEnd, body.length) == "bytes */10", 53);
+    // Dispatch never slices an unsatisfiable spec; the helper itself still
+    // clamps to the body instead of overrunning it.
+    rangeExpect(ranges.sliceBody(body, pastEnd) == "j", 54);
+
+    rangeSpec hugeStart = new rangeSpec();
+    ranges.parseRangeInto(hugeStart, "bytes=999999-", body.length);
+    rangeExpect(hugeStart.valid && hugeStart.start == 999999, 55);
+    rangeExpect(ranges.isUnsatisfiable(hugeStart, body.length), 56);
+    rangeExpect(ranges.contentRange(hugeStart, body.length) == "bytes */10", 57);
+
+    rangeSpec backwards = new rangeSpec();
+    ranges.parseRangeInto(backwards, "bytes=5-3", body.length);
+    rangeExpect(backwards.valid && backwards.start == 5 && backwards.end == 3, 58);
+    rangeExpect(ranges.isUnsatisfiable(backwards, body.length), 59);
+    rangeExpect(ranges.contentRange(backwards, body.length) == "bytes */10", 60);
+
+    rangeSpec zeroSuffix = new rangeSpec();
+    ranges.parseRangeInto(zeroSuffix, "bytes=-0", body.length);
+    rangeExpect(zeroSuffix.valid && zeroSuffix.isSuffix, 61);
+    rangeExpect(ranges.isUnsatisfiable(zeroSuffix, body.length), 62);
+    rangeExpect(ranges.contentRange(zeroSuffix, body.length) == "bytes */10", 63);
+
+    // No length means no range can be satisfied, and no spec is parsed.
+    rangeSpec emptyBody = new rangeSpec();
+    ranges.parseRangeInto(emptyBody, "bytes=0-1", 0);
+    rangeExpect(!emptyBody.valid, 64);
+    rangeExpect(ranges.contentRange(emptyBody, 0) == "bytes */0", 65);
+    rangeExpect(ranges.sliceBody("", emptyBody) == "", 66);
+    printline("unsatisfiable range checks ok");
+}
+
+public void checkMalformedIsIgnored() {
+    rangeExpectInvalid("bytes=abc", 10);
+    rangeExpectInvalid("items=0-1", 10);
+    rangeExpectInvalid("bytes=0-1,5-6", 10);
+    rangeExpectInvalid("bytes=0--1", 10);
+    rangeExpectInvalid("bytes=2147483648-0", 10);
+    rangeExpectInvalid("bytes=9999999999-", 10);
+    rangeExpectInvalid("bytes=-9999999999", 10);
+    rangeExpectInvalid("bytes=0-x", 10);
+    rangeExpectInvalid("bytes=-x", 10);
+    rangeExpectInvalid("bytes=", 10);
+    rangeExpectInvalid("", 10);
+    rangeExpectInvalid("bytes=1.5-2", 10);
+    rangeExpectInvalid("bytes=0-1", 0);
+
+    string longHeader = "bytes=0-1";
+    for (int i = 0; i < 300; i++) { longHeader += "x"; }
+    rangeExpectInvalid(longHeader, 10);
+
+    // An ignored header leaves no spec; dispatch serves the full body on
+    // that path, while the helper itself simply has nothing to slice.
+    rangeSpec ignored = new rangeSpec();
+    ranges.parseRangeInto(ignored, "bytes=0-1,5-6", 10);
+    rangeExpect(!ignored.valid && ranges.sliceBody("abcdefghij", ignored) == "", 9000);
+    printline("malformed range checks ok");
+}
+
+public void checkAdoptAndHelpers() {
+    rangeSpec source = new rangeSpec();
+    ranges.parseRangeInto(source, "bytes=1-3", 10);
+    rangeSpec copy = new rangeSpec();
+    copy.adopt(source);
+    rangeExpect(copy.valid && copy.start == 1 && copy.end == 3, 70);
+    rangeExpect(copy.isSuffix == source.isSuffix, 71);
+    rangeExpect(copy.suffixLength == source.suffixLength, 72);
+    rangeExpect(ranges.sliceBody("abcdefghij", copy) == "bcd", 73);
+
+    // A parsed-but-unused spec reports 206 only when satisfiable.
+    rangeSpec fresh = new rangeSpec();
+    rangeExpect(!fresh.valid, 74);
+    rangeExpect(ranges.rangeStatus(fresh, 10) == 206, 75);
+    rangeExpect(ranges.contentRange(fresh, 10) == "bytes */10", 76);
+    printline("range helper checks ok");
+}

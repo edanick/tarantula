@@ -1,0 +1,9 @@
+{
+    name: "ranges_site",
+    domain: "localhost",
+    port: 18093,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    ranges: true
+}

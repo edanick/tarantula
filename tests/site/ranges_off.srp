@@ -1,0 +1,9 @@
+{
+    name: "ranges_off_site",
+    domain: "localhost",
+    port: 18094,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    ranges: false
+}

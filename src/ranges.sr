@@ -1,0 +1,190 @@
+mod export ranges;
+
+// HTTP byte ranges for static responses (SPEC §7 `ranges`, SPEC §11).
+//
+// One caller-owned `rangeSpec` is filled from one `Range` header value by
+// `parseRangeInto`; every other export takes that instance plus primitives and
+// returns a primitive. No module globals and no cross-module class returns.
+// The compiled `.eml` page body is just a string here, so a range is a span of
+// the body string the server holds, not a re-read of the underlying file.
+//
+// Only a single `bytes=` range is understood. Multiple ranges, other units and
+// malformed numbers are marked invalid so dispatch ignores the header and
+// serves the whole 200 response, as the spec requires for an unparsable range.
+
+class rangeSpec {
+    public bool valid;
+    public int start;
+    public int end;
+    public bool isSuffix;
+    public int suffixLength;
+
+    construct {
+        this.valid = false;
+        this.start = 0;
+        this.end = 0;
+        this.isSuffix = false;
+        this.suffixLength = 0;
+    }
+
+    // Same-module copy, for callers that need to keep a parsed spec.
+    public void adopt(rangeSpec other) {
+        this.valid = other.valid;
+        this.start = other.start;
+        this.end = other.end;
+        this.isSuffix = other.isSuffix;
+        this.suffixLength = other.suffixLength;
+    }
+}
+
+private int rangeMaxHeaderChars() {
+    return 256;
+}
+
+private int rangeMaxValue() {
+    return 2147483647;
+}
+
+// Portable span [start, endExclusive): a single-argument tail followed by
+// substr(0, count). The two-argument form disagrees across compilers.
+private string rangeText(string text, int start, int endExclusive) {
+    if (start < 0 || endExclusive <= start) { return ""; }
+    string tail = text.substr(start);
+    int count = endExclusive - start;
+    if (count > tail.length) { count = tail.length; }
+    return tail.substr(0, count);
+}
+
+// Non-negative decimal only, bounded to the int range. -1 means "not a
+// number"; every valid value is >= 0, so the sentinel cannot collide.
+private int rangeDigits(string text) {
+    if (text.length == 0 || text.length > 10) { return -1; }
+    int value = 0;
+    for (int i = 0; i < text.length; i++) {
+        char c = text[i];
+        if (c < '0' || c > '9') { return -1; }
+        int digit = (int)c - 48;
+        // Guard BEFORE multiplying: 214748364 * 10 + 9 is still in range,
+        // anything larger would overflow before a post-check could see it.
+        if (value > 214748364) { return -1; }
+        value = value * 10;
+        if (value > rangeMaxValue() - digit) { return -1; }
+        value += digit;
+    }
+    return value;
+}
+
+// -1 = no dash, -2 = more than one dash (never a single valid range),
+// otherwise the position of the one dash.
+private int rangeDashAt(string text) {
+    int at = -1;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '-') {
+            if (at >= 0) { return -2; }
+            at = i;
+        }
+    }
+    return at;
+}
+
+// Parses one `bytes=<start>-<end>`, `bytes=<start>-` or `bytes=-<suffix>`
+// header into the caller-owned spec. An unparsable header leaves `valid`
+// false (dispatch then serves the full body); a parsed range whose numbers
+// cannot be satisfied is still `valid` and is answered with 416 by the caller.
+public void parseRangeInto(rangeSpec spec, string headerValue, int totalLength) {
+    spec.valid = false;
+    spec.start = 0;
+    spec.end = 0;
+    spec.isSuffix = false;
+    spec.suffixLength = 0;
+    if (totalLength <= 0) { return; }
+
+    string value = headerValue.trim();
+    if (value.length == 0 || value.length > rangeMaxHeaderChars()) { return; }
+    if (rangeText(value.toLower(), 0, 6) != "bytes=") { return; }
+
+    string body = rangeText(value, 6, value.length).trim();
+    if (body.length == 0 || body.indexOf(",") >= 0) { return; }
+    int dash = rangeDashAt(body);
+    if (dash < 0) { return; }
+    string left = rangeText(body, 0, dash).trim();
+    string right = rangeText(body, dash + 1, body.length).trim();
+
+    if (left.length == 0) {
+        // Suffix form: the last N bytes. N == 0 is a valid but unsatisfiable
+        // range; N >= total selects the whole body.
+        int amount = rangeDigits(right);
+        if (amount < 0) { return; }
+        spec.valid = true;
+        spec.isSuffix = true;
+        spec.suffixLength = amount;
+        spec.start = 0;
+        spec.end = totalLength - 1;
+        if (amount > 0 && amount < totalLength) {
+            spec.start = totalLength - amount;
+        }
+        return;
+    }
+
+    int begin = rangeDigits(left);
+    if (begin < 0) { return; }
+    spec.valid = true;
+    spec.start = begin;
+    spec.end = begin;
+
+    // A start at or past the end is parsed but cannot be satisfied.
+    if (begin >= totalLength) { return; }
+
+    int finish = totalLength - 1;
+    if (right.length > 0) {
+        int asked = rangeDigits(right);
+        if (asked < 0) {
+            spec.valid = false;
+            spec.start = 0;
+            spec.end = 0;
+            return;
+        }
+        // An end before the start is parsed but unsatisfiable; dispatch
+        // answers 416 with the real total.
+        if (asked < begin) { spec.end = asked; return; }
+        if (asked < finish) { finish = asked; }
+    }
+    spec.end = finish;
+}
+
+public bool isUnsatisfiable(rangeSpec spec, int totalLength) {
+    if (!spec.valid || totalLength <= 0) { return false; }
+    if (spec.isSuffix) { return spec.suffixLength <= 0; }
+    return spec.start < 0 || spec.start >= totalLength
+        || spec.end < spec.start || spec.end < 0;
+}
+
+// 206 for a satisfiable spec, 416 when it cannot be satisfied. The caller
+// decides whether a range answer applies at all.
+public int rangeStatus(rangeSpec spec, int totalLength) {
+    if (isUnsatisfiable(spec, totalLength)) { return 416; }
+    return 206;
+}
+
+public string contentRange(rangeSpec spec, int totalLength) {
+    if (!spec.valid || isUnsatisfiable(spec, totalLength)) {
+        return "bytes */" + (string)totalLength;
+    }
+    return "bytes " + (string)spec.start + "-" + (string)spec.end
+        + "/" + (string)totalLength;
+}
+
+// The selected span of the body actually held by the server. Every bound is
+// clamped to that body's length, so a spec parsed against a different total
+// cannot overrun. Dispatch only calls this for a satisfiable spec.
+public string sliceBody(string body, rangeSpec spec) {
+    int total = body.length;
+    if (total <= 0 || !spec.valid) { return ""; }
+    int start = spec.start;
+    if (start < 0) { start = 0; }
+    if (start >= total) { start = total - 1; }
+    int end = spec.end;
+    if (end < start) { end = start; }
+    if (end >= total) { end = total - 1; }
+    return rangeText(body, start, end + 1);
+}

@@ -1,0 +1,13 @@
+import * from range_checks;
+
+// Byte-range checks live in their own binary (tests13.srp); the module set
+// stays small so the bootstrap compiler does not fault at startup.
+void main() {
+    range_checks.checkSiteConfig();
+    range_checks.checkExplicitAndOpenEnded();
+    range_checks.checkSuffixAndClamping();
+    range_checks.checkUnsatisfiable();
+    range_checks.checkMalformedIsIgnored();
+    range_checks.checkAdoptAndHelpers();
+    printline("all range checks passed");
+}
