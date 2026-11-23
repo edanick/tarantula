@@ -1,5 +1,6 @@
 import * from config;
 import * from errors;
+import * from health;
 import * from ratelimit;
 import * from tracing;
 
@@ -122,6 +123,11 @@ class siteConfig {
     // while the manifest keys are snake_case, as with `rateLimit` above.
     public traceConfig trace;
 
+    // Health checks (SPEC §11). Parsed once here from the `health` object;
+    // dispatch reads the policy (paths, bodies, readiness status) directly.
+    // No live state lives in this config — the probes are pure answers.
+    public healthConfig health;
+
     construct {
         this.file = "";
         this.root = "";
@@ -145,6 +151,7 @@ class siteConfig {
         this.errorRoute = "";
         this.rateLimit = new rateLimitConfig();
         this.trace = new traceConfig();
+        this.health = new healthConfig();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -174,6 +181,7 @@ class siteConfig {
         this.errorRoute = other.errorRoute;
         this.rateLimit.adopt(other.rateLimit);
         this.trace.adopt(other.trace);
+        this.health.adopt(other.health);
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -326,6 +334,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     if (cfg.errorRoute.length > 1024) { cfg.errorRoute = ""; }
     ratelimit.configureRateLimitInto(cfg.rateLimit, doc.field("rate_limit"));
     tracing.configureInto(cfg.trace, doc.field("request_id"));
+    health.configureHealthInto(cfg.health, doc.field("health"));
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);

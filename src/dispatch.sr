@@ -7,6 +7,7 @@ import * from session;
 import * from handler;
 import * from security;
 import * from errors;
+import * from health;
 import * from ratelimit;
 import * from time;
 import * from tracing;
@@ -35,6 +36,11 @@ private rateLimitConfig currentRateConfig = new rateLimitConfig();
 private traceConfig currentTrace = new traceConfig();
 private traceRecord currentRecord = new traceRecord();
 
+// Health endpoints (SPEC §11) carry no live state: the parsed policy is copied
+// from the site config into this module singleton, and `routeRequest` copies it
+// into a caller-owned local before the cross-module calls.
+private healthConfig currentHealth = new healthConfig();
+
 public int configuredPort() {
     return currentSite.port;
 }
@@ -60,6 +66,12 @@ public void configure(string manifestFile) {
     traceConfig loadedTrace = new traceConfig();
     loadedTrace.adopt(loadedSite.trace);
     currentTrace.adopt(loadedTrace);
+
+    // The site reader already parsed `health`; copy it through a local and a
+    // same-module adopt, never by passing the module singleton across a boundary.
+    healthConfig loadedHealth = new healthConfig();
+    loadedHealth.adopt(loadedSite.health);
+    currentHealth.adopt(loadedHealth);
 
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
@@ -144,6 +156,26 @@ private bool checkRateLimit(rateState localState, rateLimitConfig cfg,
     res.header("Retry-After", (string)ratelimit.retryAfterSeconds(cfg.windowMs));
     res.send(errors.bodyFor(pages, 429));
     return false;
+}
+
+// Health probes are answered by the server itself. The caller has already
+// applied the security headers and attached the request id; this helper only
+// adds the probe's own headers and body. It returns the status actually written
+// when `cleanPath` is a health endpoint, or -1 when the caller should continue
+// the normal pipeline. The policy is a caller-owned local.
+private int answerHealth(healthConfig cfg, response res, string cleanPath) {
+    if (!health.isHealthPath(cfg, cleanPath)) { return -1; }
+    string body = health.healthBody(cfg, cleanPath);
+    int code = health.healthStatus(cfg, cleanPath);
+    if (body.length > 0 && body[0] == '{') {
+        res.header("Content-Type", "application/json");
+    } else {
+        res.header("Content-Type", "text/plain");
+    }
+    res.header("Cache-Control", "no-store");
+    res.status(code);
+    res.send(body);
+    return statusOf(res);
 }
 
 // std `response` exposes no status getter and a handler may choose its own
@@ -231,10 +263,21 @@ private int routeRequest(request req, response res, string rawPath, string metho
     // before the first status/send call.
     security.applyInto(res, localSite, origin);
 
+    // Health probes are server-owned and are NEVER rate-limited: an orchestrator
+    // polls them on a short interval forever. They run after the security
+    // headers and request id are attached, but before the counter store, routing
+    // and static files. `session.begin` already ran in `handle`, so a first-visit
+    // probe may carry a Set-Cookie; that preserves the one-session-per-request
+    // invariant and is harmless to a probe that only reads status and body.
+    // Metrics and TLS remain out of scope; only these two paths are special.
+    healthConfig localHealth = new healthConfig();
+    localHealth.adopt(currentHealth);
+    int healthCode = answerHealth(localHealth, res, clean);
+    if (healthCode >= 0) { return healthCode; }
+
     // Rate limiting is the last preflight before routing. OPTIONS preflights
-    // already returned above; health/metrics paths would be added before this
-    // block when they exist. Copy the module globals into locals, run the
-    // bounded check, then adopt the updated local store back.
+    // and health probes already returned above. Copy the module globals into
+    // locals, run the bounded check, then adopt the updated local store back.
     rateLimitConfig rateCfg = new rateLimitConfig();
     rateCfg.adopt(currentRateConfig);
     if (rateCfg.enabled) {

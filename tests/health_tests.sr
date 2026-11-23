@@ -1,0 +1,13 @@
+import * from health_checks;
+
+// Health checks live in their own binary (tests11.srp); the bootstrap compiler
+// faults at startup when every concern is linked into one executable.
+void main() {
+    health_checks.checkDefaults();
+    health_checks.checkParsingAndBounds();
+    health_checks.checkPathMatching();
+    health_checks.checkBodiesAndStatuses();
+    health_checks.checkSiteWiring();
+    health_checks.checkUniqueNames();
+    printline("all health checks passed");
+}

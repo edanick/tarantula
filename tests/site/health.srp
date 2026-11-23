@@ -1,0 +1,24 @@
+{
+    name: "health",
+    domain: "localhost",
+    port: 18091,
+    public: "public",
+    health: {
+        enabled: true,
+        ready_status: 503,
+        ready: false
+    },
+    rate_limit: {
+        enabled: true,
+        window_ms: 60000,
+        max: 1,
+        key_header: "X-Client"
+    },
+    request_id: {
+        enabled: true,
+        header: "X-Request-Id",
+        accept_incoming: true,
+        log_file: "output/health_trace.log",
+        log_enabled: true
+    }
+}

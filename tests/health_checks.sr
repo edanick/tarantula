@@ -1,0 +1,202 @@
+import * from fs;
+import * from config;
+import * from health;
+import * from site;
+
+// Health checks live in their own binary (tests11.srp). The bootstrap compiler
+// faults at startup when every concern is linked into one executable, so this
+// suite imports only fs, config, health and site.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+private string repeat(string ch, int count) {
+    string result = "";
+    for (int i = 0; i < count; i++) { result += ch; }
+    return result;
+}
+
+public void checkDefaults() {
+    healthConfig defaults = new healthConfig();
+    expect(!defaults.enabled, 1);
+    expect(defaults.livePath == "health/live", 2);
+    expect(defaults.readyPath == "health/ready", 3);
+    expect(defaults.liveBody == "ok", 4);
+    expect(defaults.readyBody == "ready", 5);
+    expect(defaults.readyStatusCode == 200, 6);
+    expect(defaults.ready, 7);
+
+    // A site without a `health` object keeps the defaults, and crucially stays
+    // disabled: no endpoint is intercepted until the site opts in.
+    configNode absent = new configNode();
+    healthConfig untouched = new healthConfig();
+    health.configureHealthInto(untouched, absent);
+    expect(!untouched.enabled, 8);
+    expect(untouched.livePath == "health/live", 9);
+    expect(untouched.readyBody == "ready", 10);
+    expect(untouched.readyStatusCode == 200, 11);
+    expect(health.isReady(untouched), 12);
+    expect(!health.isHealthPath(untouched, "health/live"), 13);
+
+    healthConfig adopted = new healthConfig();
+    adopted.adopt(defaults);
+    expect(adopted.enabled == defaults.enabled, 14);
+    expect(adopted.livePath == defaults.livePath, 15);
+    expect(adopted.readyBody == defaults.readyBody, 16);
+    expect(adopted.readyStatusCode == defaults.readyStatusCode, 17);
+    expect(adopted.ready == defaults.ready, 18);
+    printline("health config defaults and adopt ok");
+}
+
+public void checkParsingAndBounds() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, live_path: \"ping/alive\", ready_path: \"ping/ready\", "
+        + "live_body: \"{\\\"status\\\":\\\"up\\\"}\", ready_body: \"WAIT\", "
+        + "ready_status: 503, ready: false }");
+    healthConfig cfg = new healthConfig();
+    health.configureHealthInto(cfg, node);
+    expect(cfg.enabled, 20);
+    expect(cfg.livePath == "ping/alive", 21);
+    expect(cfg.readyPath == "ping/ready", 22);
+    expect(cfg.liveBody == "{\"status\":\"up\"}", 23);
+    expect(cfg.readyBody == "WAIT", 24);
+    expect(cfg.readyStatusCode == 503, 25);
+    expect(!cfg.ready, 26);
+
+    // Paths cap at 128 characters, bodies at 1024, silently truncated.
+    string longPath = repeat("x", 200);
+    string longBody = repeat("b", 2000);
+    config.parseConfigInto(node,
+        "{ enabled: true, live_path: \"" + longPath + "\", "
+        + "ready_body: \"" + longBody + "\" }");
+    healthConfig bounded = new healthConfig();
+    health.configureHealthInto(bounded, node);
+    expect(bounded.livePath.length == 128, 27);
+    expect(bounded.readyBody.length == 1024, 28);
+    expect(bounded.readyPath == "health/ready", 29);
+    expect(bounded.liveBody == "ok", 30);
+
+    // No partial config: every omitted key returns to its documented default.
+    config.parseConfigInto(node, "{ enabled: true }");
+    healthConfig partial = new healthConfig();
+    health.configureHealthInto(partial, node);
+    expect(partial.enabled, 31);
+    expect(partial.livePath == "health/live", 32);
+    expect(partial.readyStatusCode == 200, 33);
+
+    // Out-of-range statuses fall back to 200.
+    config.parseConfigInto(node, "{ enabled: true, ready_status: 999 }");
+    healthConfig badStatus = new healthConfig();
+    health.configureHealthInto(badStatus, node);
+    expect(badStatus.readyStatusCode == 200, 34);
+    printline("health config parsing and bounds ok");
+}
+
+public void checkPathMatching() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    healthConfig cfg = new healthConfig();
+    health.configureHealthInto(cfg, node);
+
+    // Both spellings match: cleanPath drops the leading slash, and a configured
+    // leading slash is normalized away on the config side too.
+    expect(health.isHealthPath(cfg, "health/live"), 40);
+    expect(health.isHealthPath(cfg, "/health/live"), 41);
+    expect(health.isHealthPath(cfg, "health/ready"), 42);
+    expect(health.isHealthPath(cfg, "/health/ready"), 43);
+    expect(health.isHealthPath(cfg, "/health/live?probe=1"), 44);
+    expect(!health.isHealthPath(cfg, "health/unknown"), 45);
+    expect(!health.isHealthPath(cfg, "/"), 46);
+    expect(!health.isHealthPath(cfg, ""), 47);
+
+    config.parseConfigInto(node,
+        "{ enabled: true, live_path: \"/probe/live\" }");
+    healthConfig configured = new healthConfig();
+    health.configureHealthInto(configured, node);
+    expect(health.isHealthPath(configured, "/probe/live"), 48);
+    expect(health.isHealthPath(configured, "probe/live"), 49);
+    expect(health.isHealthPath(configured, "health/live") == false, 50);
+    printline("health path matching ok");
+}
+
+public void checkBodiesAndStatuses() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, live_body: \"ALIVE\", ready_body: \"{\\\"ok\\\":false}\", "
+        + "ready_status: 503, ready: false }");
+    healthConfig cfg = new healthConfig();
+    health.configureHealthInto(cfg, node);
+
+    expect(health.healthBody(cfg, "health/live") == "ALIVE", 60);
+    expect(health.healthBody(cfg, "/health/ready") == "{\"ok\":false}", 61);
+    expect(health.healthBody(cfg, "health/unknown") == "", 62);
+    expect(health.healthStatus(cfg, "health/live") == 200, 63);
+    expect(health.healthStatus(cfg, "health/ready") == 503, 64);
+    expect(health.isReady(cfg) == false, 65);
+
+    cfg.ready = true;
+    expect(health.isReady(cfg), 66);
+    expect(health.healthStatus(cfg, "health/ready") == 200, 67);
+    expect(health.healthStatus(cfg, "health/live") == 200, 68);
+
+    // A disabled config answers nothing, even though the paths still exist.
+    config.parseConfigInto(node, "{ ready: false, ready_status: 503 }");
+    healthConfig disabled = new healthConfig();
+    health.configureHealthInto(disabled, node);
+    expect(health.healthBody(disabled, "health/live") == "", 69);
+    expect(health.healthStatus(disabled, "health/ready") == 200, 70);
+    printline("health bodies and statuses ok");
+}
+
+public void checkSiteWiring() {
+    fs.createDir("tests/output");
+    string manifest = configFile("health_site.cfg",
+        "{ domain: \"localhost\", port: 18091, "
+        + "health: { enabled: true, ready_status: 503, ready: false }, "
+        + "rate_limit: { enabled: true, window_ms: 60000, max: 1, "
+        + "key_header: \"X-Client\" } }");
+    siteConfig cfg = new siteConfig();
+    site.readInto(cfg, manifest);
+    expect(cfg.health.enabled, 80);
+    expect(cfg.health.readyStatusCode == 503, 81);
+    expect(!cfg.health.ready, 82);
+    expect(cfg.health.livePath == "health/live", 83);
+    expect(cfg.health.liveBody == "ok", 84);
+    expect(cfg.rateLimit.enabled, 85);
+    expect(cfg.rateLimit.maxRequests == 1, 86);
+
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(cfg);
+    expect(adopted.health.enabled, 87);
+    expect(adopted.health.readyStatusCode == 503, 88);
+    expect(adopted.health.readyBody == "ready", 89);
+
+    siteConfig bare = new siteConfig();
+    site.readInto(bare, configFile("health_absent.cfg", "{ domain: \"localhost\" }"));
+    expect(!bare.health.enabled, 90);
+    expect(bare.health.readyStatusCode == 200, 91);
+    printline("health site config wiring ok");
+}
+
+public void checkUniqueNames() {
+    // All five qualified exports are called together in one binary. A
+    // same-name same-arity export in another module would collide at link time
+    // and this file would not compile, so this is the uniqueness proof.
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    healthConfig cfg = new healthConfig();
+    health.configureHealthInto(cfg, node);
+    expect(health.isHealthPath(cfg, "health/live"), 100);
+    expect(health.healthBody(cfg, "health/live") == "ok", 101);
+    expect(health.healthStatus(cfg, "health/live") == 200, 102);
+    expect(health.isReady(cfg), 103);
+    printline("health export names are unique ok");
+}

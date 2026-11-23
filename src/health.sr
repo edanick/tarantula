@@ -1,0 +1,165 @@
+import * from config;
+
+mod export health;
+
+// Server-owned liveness and readiness endpoints (SPEC §11).
+//
+// A site opts in with a `health` object in its `.srp` manifest. When enabled,
+// `dispatch` answers the two configured paths itself, before rate limiting and
+// before routing or static-file handling: no handler, no asset resolution and
+// no counter is touched. The endpoints are cheap, carry no secret, and are
+// never cached by this module.
+//
+// Everything exported here takes a primitive or a caller-owned `healthConfig`.
+// Nothing returns a class for a caller to read fields off, and no module-global
+// instance is ever handed to a cross-module call (both are bootstrap-compiler
+// landmines documented in docs/DECISIONS.md). Function names are unique across
+// the whole project: a same-name same-arity export in another module collides
+// in dispatch even when the call site is qualified.
+
+private int maxPathChars() {
+    return 128;
+}
+
+private int maxBodyChars() {
+    return 1024;
+}
+
+// A configured value is stored verbatim up to its bound; long values are
+// truncated rather than rejected so a hostile manifest cannot grow a response.
+private string bounded(string text, int limit) {
+    if (text.length > limit) { return text.substr(0, limit); }
+    return text;
+}
+
+// Status codes outside the HTTP range fall back to the default. The body and
+// path bounds are enforced in configureHealthInto; this keeps a hand-edited
+// config from writing an absurd status line.
+private int validStatus(int code) {
+    if (code < 100 || code > 599) { return 200; }
+    return code;
+}
+
+// Paths are compared without a leading slash (and without a trailing slash or
+// query), the same spelling `router.cleanPath` produces. Normalizing both
+// sides means a configured "/health/live" and a request for "/health/live"
+// still match the default "health/live".
+private string normalizedPath(string path) {
+    string result = path;
+    int query = -1;
+    for (int i = 0; i < result.length; i++) {
+        if (result[i] == '?') { query = i; break; }
+    }
+    if (query >= 0) { result = result.substr(0, query); }
+    while (result.length > 0 && result[0] == '/') { result = result.substr(1); }
+    while (result.length > 0 && result[result.length - 1] == '/') {
+        result = result.substr(0, result.length - 1);
+    }
+    return result;
+}
+
+class healthConfig {
+    public bool enabled;
+    public string livePath;
+    public string readyPath;
+    public string liveBody;
+    public string readyBody;
+    public int readyStatusCode;
+    public bool ready;
+
+    construct {
+        this.enabled = false;
+        this.livePath = "health/live";
+        this.readyPath = "health/ready";
+        this.liveBody = "ok";
+        this.readyBody = "ready";
+        this.readyStatusCode = 200;
+        this.ready = true;
+    }
+
+    // Same-module copy. `dispatch` fills a caller-owned local from its module
+    // singleton with this method before reading any field.
+    public void adopt(healthConfig other) {
+        this.enabled = other.enabled;
+        this.livePath = other.livePath;
+        this.readyPath = other.readyPath;
+        this.liveBody = other.liveBody;
+        this.readyBody = other.readyBody;
+        this.readyStatusCode = other.readyStatusCode;
+        this.ready = other.ready;
+    }
+}
+
+// Reads the `health` object of a site manifest into a caller-owned config. A
+// missing / non-object node leaves the documented defaults in place; in
+// particular `enabled` stays false, so a site without the object has no health
+// endpoints at all. Paths are capped at 128 characters and bodies at 1024.
+public void configureHealthInto(healthConfig cfg, configNode node) {
+    cfg.enabled = false;
+    cfg.livePath = "health/live";
+    cfg.readyPath = "health/ready";
+    cfg.liveBody = "ok";
+    cfg.readyBody = "ready";
+    cfg.readyStatusCode = 200;
+    cfg.ready = true;
+    if (node.kind != "object") { return; }
+
+    cfg.enabled = node.field("enabled").boolValue(false);
+
+    // An absent (or empty) string keeps its default; a non-empty value is
+    // bounded and stored as written. Empty strings are treated as "not set" so
+    // a partial config can never blank out an endpoint's path or body.
+    string livePath = node.field("live_path").stringValue();
+    if (livePath.length > 0) { cfg.livePath = bounded(livePath, maxPathChars()); }
+    string readyPath = node.field("ready_path").stringValue();
+    if (readyPath.length > 0) { cfg.readyPath = bounded(readyPath, maxPathChars()); }
+    string liveBody = node.field("live_body").stringValue();
+    if (liveBody.length > 0) { cfg.liveBody = bounded(liveBody, maxBodyChars()); }
+    string readyBody = node.field("ready_body").stringValue();
+    if (readyBody.length > 0) { cfg.readyBody = bounded(readyBody, maxBodyChars()); }
+
+    cfg.readyStatusCode = validStatus(node.field("ready_status").intValue(200));
+    cfg.ready = node.field("ready").boolValue(true);
+}
+
+// True only when health endpoints are enabled and the cleaned request path is
+// one of the two configured paths. Leading slashes and a query suffix are
+// ignored on both sides; the empty path never matches.
+public bool isHealthPath(healthConfig cfg, string cleanPath) {
+    if (!cfg.enabled) { return false; }
+    string path = normalizedPath(cleanPath);
+    if (path.length == 0) { return false; }
+    if (path == normalizedPath(cfg.livePath)) { return true; }
+    if (path == normalizedPath(cfg.readyPath)) { return true; }
+    return false;
+}
+
+// The configured body for that path, or "" when the path is not a health
+// endpoint (or health is disabled). An empty configured value keeps the default
+// in configureHealthInto, so an empty result here always means "not a probe".
+public string healthBody(healthConfig cfg, string cleanPath) {
+    if (!cfg.enabled) { return ""; }
+    string path = normalizedPath(cleanPath);
+    if (path == normalizedPath(cfg.livePath)) { return cfg.liveBody; }
+    if (path == normalizedPath(cfg.readyPath)) { return cfg.readyBody; }
+    return "";
+}
+
+// Liveness is always 200: if the server can answer, it is alive. Readiness is
+// 200 while `ready` is true and the configured `ready_status` (503 by
+// convention) when it is false. Unknown paths return 200; dispatch never asks
+// for their status.
+public int healthStatus(healthConfig cfg, string cleanPath) {
+    if (!cfg.enabled) { return 200; }
+    string path = normalizedPath(cleanPath);
+    if (path == normalizedPath(cfg.readyPath) && !cfg.ready) {
+        return validStatus(cfg.readyStatusCode);
+    }
+    return 200;
+}
+
+// The raw readiness flag, exposed for callers that want to gate work without
+// building a path.
+public bool isReady(healthConfig cfg) {
+    return cfg.ready;
+}
