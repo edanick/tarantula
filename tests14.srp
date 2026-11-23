@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_compression",
+    entry: "tests/compression_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/compression_tests.exe"
+}

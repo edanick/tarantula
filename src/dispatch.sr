@@ -13,6 +13,8 @@ import * from time;
 import * from tracing;
 import * from metrics;
 import * from ranges;
+import * from encoding;
+import * from response_compression;
 
 mod export dispatch;
 
@@ -176,6 +178,24 @@ private void sendAsset(response res, fileResult asset, siteConfig cfg) {
     res.header("Content-Type", asset.mimeType);
     res.header("ETag", etag);
     res.header("Cache-Control", "public, max-age=0");
+
+    // Compression is the LAST stage: the 304 and Range branches above have
+    // already returned, so a 304/206/416 (and every error body, which never
+    // enters sendAsset) is never compressed. Static assets are never served
+    // pre-encoded, so there is no existing Content-Encoding to preserve.
+    // The policy is copied into a caller-owned local before any cross-module
+    // call, mirroring the other singleton-copy patterns in this module.
+    compressionConfig ccfg = new compressionConfig();
+    ccfg.adopt(cfg.compression);
+    string ae = http_server.requestHeader("Accept-Encoding");
+    if (response_compression.shouldCompress(ccfg, ae, asset.mimeType, asset.body.length)) {
+        byte[] bodyBytes = encoding.latin1Encode(asset.body);
+        byte[] gz = response_compression.compressedBody(bodyBytes, ccfg.level);
+        res.header("Content-Encoding", "gzip");
+        res.header("Vary", "Accept-Encoding");
+        response_compression.sendGzipBody(res, gz);
+        return;
+    }
     res.send(asset.body);
 }
 

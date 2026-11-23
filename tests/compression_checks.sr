@@ -1,0 +1,111 @@
+import * from config;
+import * from encoding;
+import { gzip } from compression;
+import * from response_compression;
+
+// Response-compression unit checks live in their own binary (tests14.srp).
+// Kept to a small module set so the bootstrap compiler does not fault at
+// startup: config + encoding + compression + response_compression only.
+
+private void respcompExpect(bool ok, int code) {
+    if (!ok) { exit(code); }
+}
+
+public void checkDefaults() {
+    compressionConfig cfg = new compressionConfig();
+    respcompExpect(!cfg.enabled, 1);
+    respcompExpect(cfg.minBytes == 1024, 2);
+    respcompExpect(cfg.level == 6, 3);
+    respcompExpect(cfg.types.length == 5, 4);
+    respcompExpect(cfg.types[0] == "text/html", 5);
+    respcompExpect(cfg.types[4] == "application/javascript", 6);
+
+    compressionConfig adopted = new compressionConfig();
+    adopted.enabled = true;
+    adopted.minBytes = 99;
+    adopted.level = 1;
+    adopted.types = [];
+    adopted.adopt(cfg);
+    respcompExpect(!adopted.enabled && adopted.minBytes == 1024 && adopted.level == 6, 7);
+    respcompExpect(adopted.types.length == 5, 8);
+}
+
+public void checkParsing() {
+    configNode node = config.parseConfigText("{ enabled: true, min_bytes: 2048, level: 9, types: [\"text/html\", \"application/json\"] }");
+    compressionConfig cfg = new compressionConfig();
+    response_compression.configureCompressionInto(cfg, node);
+    respcompExpect(cfg.enabled, 10);
+    respcompExpect(cfg.minBytes == 2048, 11);
+    respcompExpect(cfg.level == 9, 12);
+    respcompExpect(cfg.types.length == 2, 13);
+    respcompExpect(cfg.types[0] == "text/html" && cfg.types[1] == "application/json", 14);
+
+    // An absent node keeps the defaults (compression stays off).
+    configNode absent = config.parseConfigText("{ port: 8080 }");
+    compressionConfig off = new compressionConfig();
+    response_compression.configureCompressionInto(off, absent.field("compression"));
+    respcompExpect(!off.enabled && off.minBytes == 1024 && off.types.length == 5, 15);
+
+    // Bounds: min_bytes <= 1 MiB, level 0..9, at most 32 types.
+    string many = "{ min_bytes: 2000000, level: 99, types: [";
+    for (int i = 0; i < 40; i++) {
+        if (i > 0) { many += ","; }
+        many += "\"type/" + (string)i + "\"";
+    }
+    many += "] }";
+    compressionConfig bounded = new compressionConfig();
+    response_compression.configureCompressionInto(bounded, config.parseConfigText(many));
+    respcompExpect(bounded.minBytes == 1048576, 16);
+    respcompExpect(bounded.level == 9, 17);
+    respcompExpect(bounded.types.length == 32, 18);
+
+    compressionConfig low = new compressionConfig();
+    response_compression.configureCompressionInto(low, config.parseConfigText("{ min_bytes: -5, level: -3 }"));
+    respcompExpect(low.minBytes == 0 && low.level == 0, 19);
+}
+
+public void checkDecisionTable() {
+    compressionConfig off = new compressionConfig();
+    respcompExpect(!response_compression.shouldCompress(off, "gzip", "text/html", 99999), 20);
+
+    compressionConfig cfg = new compressionConfig();
+    cfg.enabled = true;
+    respcompExpect(response_compression.shouldCompress(cfg, "gzip", "text/html", 1024), 21);
+    respcompExpect(!response_compression.shouldCompress(cfg, "gzip", "text/html", 1023), 22);
+    respcompExpect(!response_compression.shouldCompress(cfg, "br", "text/html", 2048), 23);
+    respcompExpect(!response_compression.shouldCompress(cfg, "gzip", "image/png", 2048), 24);
+    respcompExpect(response_compression.shouldCompress(cfg, "GZIP", "text/html", 2048), 25);
+    respcompExpect(!response_compression.shouldCompress(cfg, "gzip;q=0", "text/html", 2048), 26);
+    respcompExpect(!response_compression.shouldCompress(cfg, "gzip;q=0.0", "text/html", 2048), 27);
+    respcompExpect(!response_compression.shouldCompress(cfg, "deflate, gzip;q=0.00", "text/html", 2048), 28);
+    respcompExpect(response_compression.shouldCompress(cfg, "deflate, gzip;q=1.0", "text/html", 2048), 29);
+    respcompExpect(response_compression.shouldCompress(cfg, "deflate, gzip", "text/html", 2048), 30);
+    respcompExpect(!response_compression.shouldCompress(cfg, "xgzip", "text/html", 2048), 31);
+    respcompExpect(response_compression.shouldCompress(cfg, "gzip", "TEXT/HTML; charset=UTF-8", 2048), 32);
+    respcompExpect(response_compression.shouldCompress(cfg, "gzip", "text/plain", 2048), 33);
+
+    string longAe = "";
+    for (int i = 0; i < 513; i++) { longAe += "a"; }
+    respcompExpect(!response_compression.shouldCompress(cfg, longAe, "text/html", 2048), 34);
+}
+
+public void checkRoundTrip() {
+    byte[] src = [72, 101, 108, 108, 111, 0, 87, 111, 114, 108, 100, 255];
+    byte[] gz = response_compression.compressedBody(src, 6);
+    respcompExpect(gz.length > 0, 35);
+    respcompExpect(response_compression.encodedLength(gz) == gz.length, 36);
+
+    byte[] rt = gzip.decompress(gz);
+    respcompExpect(rt.length == src.length, 37);
+    for (int i = 0; i < src.length; i++) {
+        respcompExpect((src[i] & 255) == (rt[i] & 255), 38);
+    }
+
+    // Out-of-range levels are clamped, never thrown.
+    byte[] gzHigh = response_compression.compressedBody(src, 99);
+    byte[] rtHigh = gzip.decompress(gzHigh);
+    respcompExpect(rtHigh.length == src.length, 39);
+    byte[] gzLow = response_compression.compressedBody(src, -4);
+    byte[] rtLow = gzip.decompress(gzLow);
+    respcompExpect(rtLow.length == src.length, 40);
+}

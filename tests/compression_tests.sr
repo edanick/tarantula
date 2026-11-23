@@ -1,0 +1,11 @@
+import * from compression_checks;
+
+// Response-compression checks live in their own binary (tests14.srp); the
+// module set stays small so the bootstrap compiler does not fault at startup.
+void main() {
+    compression_checks.checkDefaults();
+    compression_checks.checkParsing();
+    compression_checks.checkDecisionTable();
+    compression_checks.checkRoundTrip();
+    printline("all compression checks passed");
+}

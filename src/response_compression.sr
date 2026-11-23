@@ -1,0 +1,174 @@
+import * from http_server;
+import * from net;
+import * from encoding;
+import { gzip } from compression;
+import * from config;
+
+mod export response_compression;
+
+// Response compression (SPEC §11, "gzip/deflate on the response").
+//
+// BINARY-SAFE MECHANISM (probed on BOTH core compilers before writing this):
+// a Silver string cannot carry a NUL byte -- `char(0).toString()` yields "",
+// so encoding.latin1Decode drops NULs and a string is NOT a binary container.
+// std `net.sendBytesRaw(fd, byte[])` packs each byte (including 0x00) into an
+// int[] qword buffer before the ws2_32 send, and `http_server.currentSocket()`
+// returns the in-flight client fd. Therefore the wire path is:
+//   1. render the response headers with `res.render("X")` (all headers already
+//      attached by dispatch -- security, CORS, session, request id, ETag, ...),
+//   2. take the header block up to and including "\r\n\r\n", replace its
+//      "Content-Length: 1" with the exact gzip byte count,
+//   3. latin1Encode that ASCII header block into bytes,
+//   4. concatenate header bytes + gzip bytes and hand the whole thing to
+//      `net.sendBytesRaw(http_server.currentSocket(), wire)`.
+// No `Content-Encoding` is ever claimed without this path actually sending
+// gzip bytes. gzip.compress was verified end to end: its output decompresses
+// to the exact original bytes under .NET GZipStream on both compilers.
+
+class compressionConfig {
+    public bool enabled;
+    public int minBytes;
+    public int level;
+    public string[] types;
+
+    construct {
+        this.enabled = false;
+        this.minBytes = 1024;
+        this.level = 6;
+        this.types = ["text/html", "text/plain", "text/css",
+                      "application/json", "application/javascript"];
+    }
+
+    public void adopt(compressionConfig other) {
+        this.enabled = other.enabled;
+        this.minBytes = other.minBytes;
+        this.level = other.level;
+        this.types = [];
+        for (int i = 0; i < other.types.length; i++) {
+            this.types.push(other.types[i]);
+        }
+    }
+}
+
+private int respcompClampInt(int value, int low, int high) {
+    if (value < low) { return low; }
+    if (value > high) { return high; }
+    return value;
+}
+
+// Reads the optional `compression` object. An absent/non-object node leaves
+// the defaults untouched (compression is OFF unless explicitly enabled).
+private void respcompReadTypes(compressionConfig cfg, configNode node) {
+    if (node.kind != "array") { return; }
+    cfg.types = [];
+    int count = node.vals.length;
+    if (count > 32) { count = 32; }
+    for (int i = 0; i < count; i++) {
+        string mime = node.vals[i].stringValue().lower();
+        if (mime.length == 0 || mime.length > 128) { continue; }
+        bool duplicate = false;
+        for (int j = 0; j < cfg.types.length; j++) {
+            if (cfg.types[j] == mime) { duplicate = true; }
+        }
+        if (!duplicate) { cfg.types.push(mime); }
+    }
+}
+
+public void configureCompressionInto(compressionConfig cfg, configNode node) {
+    if (node.kind != "object") { return; }
+    cfg.enabled = node.field("enabled").boolValue(false);
+    cfg.minBytes = respcompClampInt(node.field("min_bytes").intValue(cfg.minBytes), 0, 1048576);
+    cfg.level = respcompClampInt(node.field("level").intValue(cfg.level), 0, 9);
+    respcompReadTypes(cfg, node.field("types"));
+}
+
+// q=0 / q=0.0 / q=0.00 explicitly reject gzip. Other q values are accepted
+// (full q-sorting is deliberately out of scope for this feature).
+private bool respcompQIsZero(string item) {
+    int q = item.indexOf("q=");
+    if (q < 0) { return false; }
+    string tail = item.substr(q + 2);
+    int semi = tail.indexOf(";");
+    if (semi >= 0) { tail = tail.substr(0, semi); }
+    tail = tail.trim();
+    if (tail.length == 0 || tail[0] != '0') { return false; }
+    for (int i = 1; i < tail.length; i++) {
+        char c = tail[i];
+        if (c != '0' && c != '.') { return false; }
+    }
+    return true;
+}
+
+private bool respcompAcceptsGzip(string acceptEncoding) {
+    if (acceptEncoding.length > 512) { return false; }
+    string packed = acceptEncoding.lower();
+    int start = 0;
+    for (int i = 0; i <= packed.length; i++) {
+        if (i != packed.length && packed[i] != ',') { continue; }
+        string item = packed.substr(start).substr(0, i - start).trim();
+        start = i + 1;
+        if (!item.startsWith("gzip")) { continue; }
+        if (item.length > 4) {
+            char next = item[4];
+            if (next != ';' && next != ' ' && next != '\t') { continue; }
+        }
+        if (respcompQIsZero(item)) { return false; }
+        return true;
+    }
+    return false;
+}
+
+private bool respcompTypeMatches(compressionConfig cfg, string contentType) {
+    if (contentType.length == 0 || contentType.length > 256) { return false; }
+    string lower = contentType.lower();
+    for (int i = 0; i < cfg.types.length; i++) {
+        if (lower.startsWith(cfg.types[i])) { return true; }
+    }
+    return false;
+}
+
+public bool shouldCompress(compressionConfig cfg, string acceptEncoding,
+                           string contentType, int bodyLength) {
+    if (!cfg.enabled) { return false; }
+    if (bodyLength < cfg.minBytes) { return false; }
+    if (!respcompTypeMatches(cfg, contentType)) { return false; }
+    return respcompAcceptsGzip(acceptEncoding);
+}
+
+// Returns the gzip bytes. A byte[] return is safe across a module boundary
+// (gzip.compress itself does exactly this); no class instance crosses here.
+// The level is clamped to 0..9 so the codec's throw path is never reached.
+public byte[] compressedBody(byte[] original, int level) {
+    return gzip.compress(original, respcompClampInt(level, 0, 9));
+}
+
+// Exact byte length of the encoded payload. The payload travels as byte[],
+// so there is no NUL-lossy string step to miscount.
+public int encodedLength(byte[] data) {
+    return data.length;
+}
+
+private byte[] respcompConcat(byte[] a, byte[] b) {
+    byte[] out = new byte[a.length + b.length];
+    for (int i = 0; i < a.length; i++) { out[i] = a[i]; }
+    for (int i = 0; i < b.length; i++) { out[a.length + i] = b[i]; }
+    return out;
+}
+
+// Sends a complete HTTP response whose body is the already-gzipped bytes.
+// `res` carries every header dispatch attached; render("X") yields the exact
+// header block plus a one-byte placeholder body, which is removed by splitting
+// at the header terminator. The Content-Length placeholder is rewritten to the
+// gzip length before the header block is encoded back to bytes.
+public void sendGzipBody(response res, byte[] gzBody) {
+    string rendered = res.render("X");
+    int sep = rendered.indexOf("\r\n\r\n");
+    if (sep < 0) { return; }
+    string headerBlock = rendered.substr(0, sep + 4);
+    string cl = "Content-Length: 1\r\n";
+    if (headerBlock.indexOf(cl) >= 0) {
+        headerBlock = headerBlock.replace(cl, "Content-Length: " + gzBody.length.toString() + "\r\n");
+    }
+    byte[] wire = respcompConcat(encoding.latin1Encode(headerBlock), gzBody);
+    net.sendBytesRaw(http_server.currentSocket(), wire);
+}

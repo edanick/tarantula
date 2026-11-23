@@ -4,6 +4,7 @@ import * from health;
 import * from ratelimit;
 import * from tracing;
 import * from metrics;
+import * from response_compression;
 
 mod export site;
 
@@ -134,6 +135,12 @@ class siteConfig {
     // This is only the policy (enabled, path, format, bounds, per_path).
     public metricConfig metrics;
 
+    // Response compression (SPEC §11). Parsed once here from the `compression`
+    // object; the policy (enabled, min size, level, mime types) is carried as a
+    // typed class and copied through caller-owned locals into dispatch. The
+    // gzip codec and the binary-safe wire path live in response_compression.
+    public compressionConfig compression;
+
     construct {
         this.file = "";
         this.root = "";
@@ -159,6 +166,7 @@ class siteConfig {
         this.trace = new traceConfig();
         this.health = new healthConfig();
         this.metrics = new metricConfig();
+        this.compression = new compressionConfig();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -190,6 +198,7 @@ class siteConfig {
         this.trace.adopt(other.trace);
         this.health.adopt(other.health);
         this.metrics.adopt(other.metrics);
+        this.compression.adopt(other.compression);
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -344,6 +353,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     tracing.configureInto(cfg.trace, doc.field("request_id"));
     health.configureHealthInto(cfg.health, doc.field("health"));
     metrics.configureMetricsInto(cfg.metrics, doc.field("metrics"));
+    response_compression.configureCompressionInto(cfg.compression, doc.field("compression"));
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);
