@@ -8,13 +8,17 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §16.5 — site config location | **Inside the `.srp` manifest.** A site's build manifest and its configuration are one file. | `src/config.sr`, `src/site.sr`; the demo site is `tests/site/main.srp` |
 | §16.2b — EML text and header | **Bare text:** `title { My Title }`. A bare name in a block that is not followed by `(`, `{`, `;` or `,` is text on the parent, not a child element. The import header keeps the owner's spelling `import * from name;`. | `src/eml_markup.sr` |
 | §16.4 — route `type` | **Packed string plus list alias.** `"POST|GET|DELETE"` and `"*"` work as written; `["POST","GET"]` resolves to the same method set. | `src/site.sr` → `routeConfig.fromNode` |
+| §8 / §16.1 — `state` spelling | **A — `state int x = 1;`**, as written in the notes. The alternatives B–E are rejected. | `src/state.sr` (runtime) and `src/dialect.sr` (lowering) |
+| §16.2 — where the dialect front-end lives | **A — Tarantula owns the front-end.** It lowers dialect source to ordinary Silver; none of the core compilers change. | `src/dialect.sr` → `lowerStateInto` |
 
-Everything else in §16 stays open and unimplemented. In particular: the
-dialect front-end, the `state` keyword, the client dialect, the bytecode tier,
-TLS, and the rest of the features in §11 are **not** part of this first slice.
-The session store, session cookie and per-session CSRF token are implemented
-in `src/session.sr` as a prerequisite for the later `state` keyword; they are
-**not** a `state` implementation.
+The rest of §16 stays open and unimplemented. In particular: the client
+dialect, the bytecode tier, TLS, and the rest of the features in §11 are
+**not** part of this slice. The `state` keyword is implemented with the
+bounded subset documented in [the state page](<server/06. state.md>): typed
+`int`/`string`/`bool` slots, one per session, with literal initializers and
+write-backs at return points. Handler *invocation* and bytecode interpretation
+are still unimplemented — the lowered Silver is produced, not yet executed by
+the server.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -51,3 +55,19 @@ These are not owner decisions; they are facts a reader needs to know.
   session is first created; `Path=/`. `Secure` is left off while the server
   serves local HTTP. Expiry uses `time.now()` (platform monotonic clock) and
   defaults to 30 minutes.
+- **First access uses absent-vs-default probes.** `state.stateInt`/`StateString`/`StateBool`
+  cannot tell a stored `0`, `""` or `false` from an unwritten slot using the
+  plain `getValue*` functions, so `src/session.sr` exposes three tiny
+  `hasValue*` probes backed by parallel name arrays. The initializer is stored
+  only when the probe says "absent".
+- **The lowerer emits write-backs, not assignments at the accessor.** The
+  accessor reads a slot once; mutations of the local are persisted by a
+  `state.setState<Type>(...)` line inserted before every `return;` and before
+  the function's final `}`. Indentation for those lines is taken from the
+  first declaration. Unsupported `state` lines are copied through unchanged.
+- **Test binaries are one per concern.** `tests4.srp` holds the state runtime
+  and lowering checks so that the module set stays small; the first three
+  manifests are unchanged. The Rust bootstrap compiler currently cannot
+  resolve project modules from a `tests/` entry (it fails on all four
+  manifests, including the pre-existing three), so this suite is compiled and
+  run with the self-hosted compiler only. The server itself builds with both.

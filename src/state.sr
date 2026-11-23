@@ -1,0 +1,58 @@
+import * from session;
+
+mod export state;
+
+// Typed per-session state (SPEC §8). This is the runtime half of the `state`
+// keyword; `src/dialect.sr` lowers a handler's `state <type> <name> = <init>;`
+// declarations into ordinary Silver calls into the functions below.
+//
+// Rules implemented here:
+//   - one value per session, keyed by the session id — never per request,
+//     never global, never in a cookie or the response;
+//   - the initializer is stored only on the FIRST access in a session, so a
+//     later access sees whatever that session left behind;
+//   - the value lives exactly as long as the session does (expiry/destroy);
+//   - two sessions cannot see each other's values: the slot arrays live inside
+//     the session record in `session.sr`.
+//
+// The initializer is passed by value. The lowered subset uses literal
+// initializers, so evaluating the argument on each call has no observable
+// effect: the *stored* value is written once per session. An initializer with
+// side effects is deliberately outside the supported subset (see
+// `docs/server/06. state.md`).
+//
+// Every exported function takes and returns primitives only. A class instance
+// must never cross a module boundary on this toolchain, so all state ops are
+// qualified free functions that delegate to `session`'s typed slots.
+
+// Reads a state slot, storing `initializer` only if the session has no slot
+// for `key` yet.
+public int stateInt(string key, int initializer) {
+    if (!session.hasValueInt(key)) { session.setValueInt(key, initializer); }
+    return session.getValueInt(key, initializer);
+}
+
+public string stateString(string key, string initializer) {
+    if (!session.hasValueString(key)) { session.setValueString(key, initializer); }
+    return session.getValueString(key, initializer);
+}
+
+public bool stateBool(string key, bool initializer) {
+    if (!session.hasValueBool(key)) { session.setValueBool(key, initializer); }
+    return session.getValueBool(key, initializer);
+}
+
+// Explicit per-session writes. The dialect front-end emits one of these for
+// each declared state variable at every return point and at the end of the
+// handler, so local mutations are persisted.
+public void setStateInt(string key, int value) {
+    session.setValueInt(key, value);
+}
+
+public void setStateString(string key, string value) {
+    session.setValueString(key, value);
+}
+
+public void setStateBool(string key, bool value) {
+    session.setValueBool(key, value);
+}

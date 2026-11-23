@@ -1,0 +1,10 @@
+import * from state_checks;
+
+// State runtime + dialect lowering live in their own binary; the bootstrap
+// compiler faults on the larger module set when every check is linked into
+// one executable.
+void main() {
+    state_checks.checkStateRuntime();
+    state_checks.checkDialectLowering();
+    printline("all state checks passed");
+}

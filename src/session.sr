@@ -100,6 +100,30 @@ class sessionData {
         return fallback;
     }
 
+    // First-access probes for the `state` runtime. A slot that was never
+    // written is absent; these tell "absent" apart from a stored default such
+    // as 0, "" or false.
+    public bool hasInt(string key) {
+        for (int i = 0; i < this.intSlotNames.length; i++) {
+            if (this.intSlotNames[i] == key) { return true; }
+        }
+        return false;
+    }
+
+    public bool hasString(string key) {
+        for (int i = 0; i < this.stringSlotNames.length; i++) {
+            if (this.stringSlotNames[i] == key) { return true; }
+        }
+        return false;
+    }
+
+    public bool hasBool(string key) {
+        for (int i = 0; i < this.boolSlotNames.length; i++) {
+            if (this.boolSlotNames[i] == key) { return true; }
+        }
+        return false;
+    }
+
     public void setBool(string key, bool value) {
         for (int i = 0; i < this.boolSlotNames.length; i++) {
             if (this.boolSlotNames[i] == key) { this.boolSlots[i] = value; return; }
@@ -318,6 +342,26 @@ public bool getValueBool(string key, bool fallback) {
     sessionData current = currentSession();
     if (current.id.length == 0) { return fallback; }
     return current.getBool(key, fallback);
+}
+
+// True when this session already has a slot of that type under `key`.
+// `state.sr` uses these to run an initializer exactly once per session.
+public bool hasValueInt(string key) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return false; }
+    return current.hasInt(key);
+}
+
+public bool hasValueString(string key) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return false; }
+    return current.hasString(key);
+}
+
+public bool hasValueBool(string key) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return false; }
+    return current.hasBool(key);
 }
 
 // Removes the server-side session and tells the browser to drop its cookie.

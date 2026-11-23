@@ -1,0 +1,280 @@
+// Server-dialect front-end (SPEC §8, §16.2 option A).
+//
+// Lowers the `state` declarations of a handler `.sr` source into ordinary
+// Silver calls into `state.sr`. The core compilers are untouched; the result
+// of `lowerStateInto` is a normal Silver source string that a handler module
+// can compile once `src/state.sr` is in its module set.
+//
+// Supported subset — deliberately small:
+//   * one handler function with braces;
+//   * declarations of the form `state <int|string|bool> <name> = <literal>;`
+//     on their own line, with an integer, quoted-string or true/false literal;
+//   * `return;` on its own line;
+//   * the function's final `}` on its own line.
+//
+// NOT lowered (the line is copied through untouched and no slot is declared):
+//   * other types (`float64`, classes, arrays, ...);
+//   * initializers that are method calls, identifiers, arithmetic or any
+//     other expression — only literals are recognized;
+//   * method/closure lowering, `return <value>;`, inline `if (x) return;`,
+//     multiple declarations on one line, and `}` shared with other code.
+//
+// Every other line is preserved byte-for-byte. Line endings are retained by
+// splitting only on '\n' (a '\r', if present, stays part of the line).
+
+mod export dialect;
+
+// Caller-owned result. Fill it with `lowerStateInto`; do not pass a
+// module-global instance into that call.
+class lowerResult {
+    public string source;
+    public string[] name;
+    public string[] type;
+    public string[] initializer;
+
+    construct {
+        this.source = "";
+        this.name = [];
+        this.type = [];
+        this.initializer = [];
+    }
+}
+
+// One recognized declaration. `valid` is false for everything unsupported.
+class stateDecl {
+    public bool valid;
+    public string indent;
+    public string typeName;
+    public string accessor;
+    public string varName;
+    public string initLiteral;
+    public string trailing;
+
+    construct {
+        this.valid = false;
+        this.indent = "";
+        this.typeName = "";
+        this.accessor = "";
+        this.varName = "";
+        this.initLiteral = "";
+        this.trailing = "";
+    }
+}
+
+private string sliceOf(string text, int start, int endExclusive) {
+    string tail = text.substr(start);
+    return tail.substr(0, endExclusive - start);
+}
+
+private string[] splitLines(string text) {
+    string[] lines = [];
+    int start = 0;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '\n') {
+            lines.push(sliceOf(text, start, i));
+            start = i + 1;
+        }
+    }
+    lines.push(text.substr(start));
+    return lines;
+}
+
+// Net brace depth of a line, ignoring braces inside double-quoted literals.
+private int braceDelta(string line) {
+    int delta = 0;
+    bool inString = false;
+    for (int i = 0; i < line.length; i++) {
+        char c = line[i];
+        if (c == '"') {
+            inString = !inString;
+            continue;
+        }
+        if (inString) { continue; }
+        if (c == '{') { delta++; }
+        else if (c == '}') { delta--; }
+    }
+    return delta;
+}
+
+private void addWriteBacks(string[] lines, string[] names, string[] accessors, string indent) {
+    for (int i = 0; i < names.length; i++) {
+        lines.push(indent + "state.setState" + accessors[i] + "(\"" + names[i] + "\", " + names[i] + ");");
+    }
+}
+
+// A scanner over one source line. Uses single-arg `substr` tails for spans;
+// `substr(start, count)` is not used anywhere (compiler landmine).
+class dialectScanner {
+    private string text;
+    private int pos;
+    private int len;
+
+    construct(string line) {
+        this.text = line;
+        this.pos = 0;
+        this.len = line.length;
+    }
+
+    private void skipSpaces() {
+        while (this.pos < this.len) {
+            char c = this.text[this.pos];
+            if (c == ' ' || c == '\t') { this.pos++; } else { break; }
+        }
+    }
+
+    private char peek() {
+        if (this.pos >= this.len) { return ' '; }
+        return this.text[this.pos];
+    }
+
+    private void advance() {
+        this.pos++;
+    }
+
+    private string slice(int start, int endExclusive) {
+        return sliceOf(this.text, start, endExclusive);
+    }
+
+    private bool isWordChar(char c) {
+        if (c == '_') { return true; }
+        if (c >= 'a' && c <= 'z') { return true; }
+        if (c >= 'A' && c <= 'Z') { return true; }
+        if (c >= '0' && c <= '9') { return true; }
+        return false;
+    }
+
+    private string readWord() {
+        int start = this.pos;
+        while (this.pos < this.len && this.isWordChar(this.text[this.pos])) { this.advance(); }
+        return this.slice(start, this.pos);
+    }
+
+    // Only integer, quoted-string and true/false literals are accepted.
+    // Anything else returns "" and leaves the cursor where it started.
+    private string readLiteral() {
+        int start = this.pos;
+        if (start >= this.len) { return ""; }
+        char c = this.peek();
+        if (c == '"') {
+            this.advance();
+            while (this.pos < this.len) {
+                char d = this.text[this.pos];
+                if (d == '\\') {
+                    this.advance();
+                    if (this.pos < this.len) { this.advance(); }
+                    continue;
+                }
+                this.advance();
+                if (d == '"') { break; }
+            }
+            return this.slice(start, this.pos);
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            if (c == '-') { this.advance(); }
+            while (this.pos < this.len) {
+                char d = this.text[this.pos];
+                if (d < '0' || d > '9') { break; }
+                this.advance();
+            }
+            return this.slice(start, this.pos);
+        }
+        string word = this.readWord();
+        if (word == "true" || word == "false") { return word; }
+        this.pos = start;
+        return "";
+    }
+
+    public stateDecl parseDeclaration() {
+        stateDecl decl = new stateDecl();
+        int start = this.pos;
+        this.skipSpaces();
+        decl.indent = this.slice(start, this.pos);
+
+        if (this.readWord() != "state") { this.pos = start; return decl; }
+        this.skipSpaces();
+        string ty = this.readWord();
+        if (ty != "int" && ty != "string" && ty != "bool") { this.pos = start; return decl; }
+        this.skipSpaces();
+        string nm = this.readWord();
+        if (nm.length == 0) { this.pos = start; return decl; }
+        this.skipSpaces();
+        if (this.peek() != '=') { this.pos = start; return decl; }
+        this.advance();
+        this.skipSpaces();
+        string initLiteral = this.readLiteral();
+        if (initLiteral.length == 0) { this.pos = start; return decl; }
+        this.skipSpaces();
+        if (this.peek() != ';') { this.pos = start; return decl; }
+        this.advance();
+
+        decl.valid = true;
+        decl.typeName = ty;
+        decl.varName = nm;
+        decl.initLiteral = initLiteral;
+        decl.trailing = this.slice(this.pos, this.len);
+        if (ty == "int") { decl.accessor = "Int"; }
+        else if (ty == "string") { decl.accessor = "String"; }
+        else { decl.accessor = "Bool"; }
+        return decl;
+    }
+}
+
+// Fill `result` with the lowered source and the parallel declaration arrays.
+public void lowerStateInto(lowerResult result, string source) {
+    string[] lines = splitLines(source);
+    string[] outLines = [];
+    string[] names = [];
+    string[] types = [];
+    string[] inits = [];
+    string[] accessors = [];
+    string indent = "    ";
+    int depth = 0;
+
+    for (int i = 0; i < lines.length; i++) {
+        string line = lines[i];
+        dialectScanner scanner = new dialectScanner(line);
+        stateDecl decl = scanner.parseDeclaration();
+
+        if (decl.valid) {
+            if (names.length == 0) { indent = decl.indent; }
+            names.push(decl.varName);
+            types.push(decl.typeName);
+            inits.push(decl.initLiteral);
+            accessors.push(decl.accessor);
+            outLines.push(decl.indent + decl.typeName + " " + decl.varName
+                + " = state.state" + decl.accessor + "(\"" + decl.varName + "\", "
+                + decl.initLiteral + ");" + decl.trailing);
+            continue;
+        }
+
+        string trimmed = line.trim();
+        if (trimmed == "return;") {
+            addWriteBacks(outLines, names, accessors, indent);
+            outLines.push(line);
+            continue;
+        }
+        if (trimmed == "}") {
+            if (depth > 0) { depth--; }
+            if (depth == 0) { addWriteBacks(outLines, names, accessors, indent); }
+            outLines.push(line);
+            continue;
+        }
+
+        depth += braceDelta(line);
+        outLines.push(line);
+    }
+
+    result.source = outLines.join("\n");
+    result.name = names;
+    result.type = types;
+    result.initializer = inits;
+}
+
+// Thin wrapper. Callers that read the fields should prefer `lowerStateInto`
+// with a caller-owned instance; cross-module class returns are a landmine on
+// the bootstrap compiler.
+public lowerResult lowerState(string source) {
+    lowerResult result = new lowerResult();
+    lowerStateInto(result, source);
+    return result;
+}

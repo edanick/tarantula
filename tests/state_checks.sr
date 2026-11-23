@@ -1,0 +1,147 @@
+import * from state;
+import * from session;
+import * from dialect;
+import * from http_server;
+
+// Runtime semantics and lowering checks for SPEC §8. A -1 socket response is
+// used so no cookie is ever sent on a wire.
+
+private int countNeedle(string text, string needle) {
+    int count = 0;
+    int pos = 0;
+    while (pos <= text.length) {
+        int at = text.substr(pos).indexOf(needle);
+        if (at < 0) { break; }
+        count++;
+        pos += at + needle.length;
+    }
+    return count;
+}
+
+public void checkStateRuntime() {
+    session.clearAll();
+    response res = new response(-1);
+
+    session.beginWithCookie(res, "");
+    string sid = session.currentId();
+    if (sid.length != 32) { exit(130); }
+
+    // First access stores the initializer; a later write is not overwritten
+    // by calling the accessor again with the same initializer.
+    int first = state.stateInt("visits", 1);
+    if (first != 1) { exit(131); }
+    state.setStateInt("visits", 9);
+    if (state.stateInt("visits", 1) != 9) { exit(132); }
+    if (state.stateInt("visits", 1) != 9) { exit(133); }
+
+    // The same rules hold for string and bool, including false/"" defaults.
+    string nm = state.stateString("name", "Ada");
+    if (nm != "Ada") { exit(134); }
+    state.setStateString("name", "Grace");
+    if (state.stateString("name", "Ada") != "Grace") { exit(135); }
+    bool ready = state.stateBool("ready", false);
+    if (ready) { exit(136); }
+    state.setStateBool("ready", true);
+    if (!state.stateBool("ready", false)) { exit(137); }
+
+    // A simulated second request on the same cookie keeps all three values.
+    state.setStateInt("visits", 12);
+    session.beginWithCookie(res, "sid=" + sid);
+    if (session.currentId() != sid) { exit(138); }
+    if (state.stateInt("visits", 1) != 12) { exit(139); }
+    if (state.stateString("name", "Ada") != "Grace") { exit(140); }
+    if (!state.stateBool("ready", false)) { exit(141); }
+
+    // A second browser is isolated: it gets the initializers, not the first
+    // session's mutations.
+    session.beginWithCookie(res, "");
+    string other = session.currentId();
+    if (other == sid) { exit(142); }
+    if (state.stateInt("visits", 1) != 1) { exit(143); }
+    if (state.stateString("name", "Ada") != "Ada") { exit(144); }
+    if (state.stateBool("ready", false)) { exit(145); }
+
+    session.clearAll();
+    printline("state runtime checks ok");
+}
+
+public void checkDialectLowering() {
+    string src = "public void handle() {\n"
+        + "    state int visits = 1;\n"
+        + "    state string name = \"Ada\";\n"
+        + "    visits++;\n"
+        + "    response.send(name);\n"
+        + "}\n";
+    lowerResult result = new lowerResult();
+    dialect.lowerStateInto(result, src);
+    string lowered = result.source;
+
+    if (result.name.length != 2) { exit(150); }
+    if (result.name[0] != "visits") { exit(151); }
+    if (result.type[0] != "int") { exit(152); }
+    if (result.initializer[0] != "1") { exit(153); }
+    if (result.name[1] != "name") { exit(154); }
+    if (result.type[1] != "string") { exit(155); }
+    if (result.initializer[1] != "\"Ada\"") { exit(156); }
+
+    if (!lowered.contains("int visits = state.stateInt(\"visits\", 1);")) { exit(157); }
+    if (!lowered.contains("string name = state.stateString(\"name\", \"Ada\");")) { exit(158); }
+    if (!lowered.contains("state.setStateInt(\"visits\", visits);")) { exit(159); }
+    if (!lowered.contains("state.setStateString(\"name\", name);")) { exit(160); }
+    if (!lowered.contains("    visits++;\n    response.send(name);\n")) { exit(161); }
+
+    // One write-back set at the function's final closing brace.
+    int atWrite = lowered.indexOf("state.setStateInt(\"visits\", visits);");
+    int atClose = lowered.indexOf("}\n");
+    if (atWrite < 0 || atClose < 0 || atWrite > atClose) { exit(162); }
+
+    // A return inside a nested block gets its own write-back set, and the
+    // function still gets one at the end.
+    string withReturn = "public void handle() {\n"
+        + "    state int n = 0;\n"
+        + "    if (n > 3) {\n"
+        + "        return;\n"
+        + "    }\n"
+        + "    n++;\n"
+        + "}\n";
+    lowerResult r2 = new lowerResult();
+    dialect.lowerStateInto(r2, withReturn);
+    string lowered2 = r2.source;
+    int atReturn = lowered2.indexOf("return;");
+    int atFirstWrite = lowered2.indexOf("state.setStateInt(\"n\", n);");
+    if (atReturn < 0 || atFirstWrite < 0 || atFirstWrite > atReturn) { exit(163); }
+    if (countNeedle(lowered2, "state.setStateInt(\"n\", n);") != 2) { exit(164); }
+    if (!lowered2.contains("        return;\n")) { exit(165); }
+
+    // bool and a semicolon inside a string literal.
+    string extra = "void h() {\n"
+        + " state bool flag = true;\n"
+        + " state string note = \"a;b\";\n"
+        + "}\n";
+    lowerResult r3 = new lowerResult();
+    dialect.lowerStateInto(r3, extra);
+    if (r3.name.length != 2) { exit(166); }
+    if (r3.initializer[1] != "\"a;b\"") { exit(167); }
+    if (!r3.source.contains("bool flag = state.stateBool(\"flag\", true);")) { exit(168); }
+    if (!r3.source.contains("state.setStateBool(\"flag\", flag);")) { exit(169); }
+    if (!r3.source.contains("string note = state.stateString(\"note\", \"a;b\");")) { exit(170); }
+
+    // Unsupported declarations are copied through untouched and declare no
+    // slot: an unknown type, an expression initializer, and a misspelled form.
+    string unsupported = "public void handle() {\n"
+        + "    state float64 ratio = 1.0;\n"
+        + "    state int computed = helper();\n"
+        + "    stated int bogus = 2;\n"
+        + "    int plain = 2;\n"
+        + "}\n";
+    lowerResult r4 = new lowerResult();
+    dialect.lowerStateInto(r4, unsupported);
+    if (r4.name.length != 0) { exit(171); }
+    if (!r4.source.contains("state float64 ratio = 1.0;\n")) { exit(172); }
+    if (!r4.source.contains("state int computed = helper();\n")) { exit(173); }
+    if (!r4.source.contains("stated int bogus = 2;\n")) { exit(174); }
+    if (!r4.source.contains("    int plain = 2;\n}\n")) { exit(175); }
+    if (r4.source.contains("state.setState")) { exit(176); }
+
+    printline("state lowering checks ok");
+}
