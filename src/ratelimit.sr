@@ -1,0 +1,229 @@
+import * from config;
+
+mod export ratelimit;
+
+// Bounded, deterministic rate limiting (SPEC §7 `rate_limit`, SPEC §11
+// "requests per window per client").
+//
+// The algorithm is a FIXED WINDOW keyed by a client identifier. There are no
+// timers and no threads: the clock is the monotonic `time.now()` the caller
+// passes in, and the window is a plain float64 timestamp stored per key. The
+// counter store is caller-owned and lives only for the life of the server
+// process — nothing is written to disk and nothing is shared between process
+// restarts (or between instances behind a load balancer).
+//
+// Every export takes a primitive or a caller-owned instance. Nothing here
+// returns a class for a caller to read fields off, and no module-global
+// instance is ever handed to a cross-module call. `dispatch` keeps the one
+// live store, copies it into a local with this module's `adopt`, and copies the
+// updated local back after a successful request.
+//
+// Bounds (silent clamps): 1024 keys, 8192 ms window, 100000 requests per
+// window, 128 characters per client key.
+
+private int maxKeys() {
+    return 1024;
+}
+
+private int maxWindowMs() {
+    return 8192;
+}
+
+private int maxRequestsPerWindow() {
+    return 100000;
+}
+
+private int maxKeyChars() {
+    return 128;
+}
+
+class rateLimitConfig {
+    public bool enabled;
+    public int windowMs;
+    public int maxRequests;
+    public string keyHeader;
+
+    construct {
+        this.enabled = false;
+        this.windowMs = 60000;
+        this.maxRequests = 60;
+        this.keyHeader = "X-Forwarded-For";
+    }
+
+    // Same-module copy. `dispatch` fills a caller-owned local from its module
+    // singleton with this method before reading any field.
+    public void adopt(rateLimitConfig other) {
+        this.enabled = other.enabled;
+        this.windowMs = other.windowMs;
+        this.maxRequests = other.maxRequests;
+        this.keyHeader = other.keyHeader;
+    }
+}
+
+class rateState {
+    public string[] keys;
+    public int[] counts;
+    public float64[] windowStarts;
+
+    construct {
+        this.keys = [];
+        this.counts = [];
+        this.windowStarts = [];
+    }
+
+    // Deep copy of the three parallel arrays. A deep copy is deliberate: it
+    // makes the local that `dispatch.allowInto` mutates independent of the
+    // module singleton, whichever way the core compiler treats array
+    // assignment. Bounded by maxKeys().
+    public void adopt(rateState other) {
+        this.keys = [];
+        this.counts = [];
+        this.windowStarts = [];
+        int n = other.keys.length;
+        if (other.counts.length < n) { n = other.counts.length; }
+        if (other.windowStarts.length < n) { n = other.windowStarts.length; }
+        for (int i = 0; i < n; i++) {
+            this.keys.push(other.keys[i]);
+            this.counts.push(other.counts[i]);
+            this.windowStarts.push(other.windowStarts[i]);
+        }
+    }
+
+    // Private guts: position of a key, or -1. Kept local to the class so the
+    // public surface stays primitive/caller-owned.
+    private int findKey(string key) {
+        for (int i = 0; i < this.keys.length; i++) {
+            if (this.keys[i] == key) { return i; }
+        }
+        return -1;
+    }
+
+    // Drops every entry whose window has ended (or whose timestamp is ahead
+    // of `now`, which is a clock rollback). Called only when the store is
+    // full, so the work is bounded by maxKeys() and cannot run on every
+    // request.
+    private void prune(float64 now, float64 windowMs) {
+        string[] keepKeys = [];
+        int[] keepCounts = [];
+        float64[] keepStarts = [];
+        int n = this.keys.length;
+        if (this.counts.length < n) { n = this.counts.length; }
+        if (this.windowStarts.length < n) { n = this.windowStarts.length; }
+        for (int i = 0; i < n; i++) {
+            float64 started = this.windowStarts[i];
+            if (now < started || now - started >= windowMs) { continue; }
+            keepKeys.push(this.keys[i]);
+            keepCounts.push(this.counts[i]);
+            keepStarts.push(started);
+        }
+        this.keys = keepKeys;
+        this.counts = keepCounts;
+        this.windowStarts = keepStarts;
+    }
+}
+
+// Reads the `rate_limit` object of a site manifest into a caller-owned config.
+// A missing / non-object node leaves the documented defaults in place. An
+// explicit window_ms is clamped to at most 8192 ms and max to at most 100000;
+// key_header is trimmed to at most 128 characters.
+public void configureInto(rateLimitConfig cfg, configNode node) {
+    cfg.enabled = false;
+    cfg.windowMs = 60000;
+    cfg.maxRequests = 60;
+    cfg.keyHeader = "X-Forwarded-For";
+    if (node.kind != "object") { return; }
+
+    cfg.enabled = node.field("enabled").boolValue(false);
+
+    int window = node.field("window_ms").intValue(60000);
+    if (window < 1) { window = 1; }
+    if (window > maxWindowMs()) { window = maxWindowMs(); }
+    cfg.windowMs = window;
+
+    int ceiling = node.field("max").intValue(60);
+    if (ceiling < 1) { ceiling = 1; }
+    if (ceiling > maxRequestsPerWindow()) { ceiling = maxRequestsPerWindow(); }
+    cfg.maxRequests = ceiling;
+
+    string header = node.field("key_header").stringValue();
+    if (header.length == 0) { header = "X-Forwarded-For"; }
+    if (header.length > maxKeyChars()) { header = header.substr(0, maxKeyChars()); }
+    cfg.keyHeader = header;
+}
+
+// The client identifier: a trimmed configured header when it carries a value,
+// otherwise the current session id, otherwise the fixed "anonymous" fallback.
+// Never returns more than 128 characters, so the key is bounded user data.
+public string clientKey(string headerValue, string sessionId) {
+    string candidate = headerValue.trim();
+    if (candidate.length == 0) { candidate = sessionId.trim(); }
+    if (candidate.length == 0) { return "anonymous"; }
+    if (candidate.length > maxKeyChars()) {
+        candidate = candidate.substr(0, maxKeyChars());
+    }
+    return candidate;
+}
+
+// Fixed-window decision. Mutates the caller-owned `state` when a request is
+// counted; returns true while count <= maxRequests and false once exceeded.
+// A stale key starts a fresh window. When the store is full, stale keys are
+// pruned first; if it is still full the request is refused (never grown past
+// maxKeys()).
+public bool allowInto(rateState state, rateLimitConfig cfg, string key, float64 now) {
+    if (!cfg.enabled) { return true; }
+
+    int window = cfg.windowMs;
+    if (window < 1) { window = 1; }
+    float64 windowSpan = (float64)window;
+
+    int ceiling = cfg.maxRequests;
+    if (ceiling < 1) { ceiling = 1; }
+    if (ceiling > maxRequestsPerWindow()) { ceiling = maxRequestsPerWindow(); }
+
+    int idx = state.findKey(key);
+    if (idx < 0) {
+        if (state.keys.length >= maxKeys()) {
+            state.prune(now, windowSpan);
+            idx = state.findKey(key);
+        }
+        if (idx < 0) {
+            if (state.keys.length >= maxKeys()) { return false; }
+            state.keys.push(key);
+            state.counts.push(0);
+            state.windowStarts.push(now);
+            idx = state.keys.length - 1;
+        }
+    }
+
+    float64 started = state.windowStarts[idx];
+    if (now < started || now - started >= windowSpan) {
+        state.counts[idx] = 0;
+        state.windowStarts[idx] = now;
+    }
+
+    int next = state.counts[idx] + 1;
+    if (next > maxRequestsPerWindow()) { next = maxRequestsPerWindow(); }
+    state.counts[idx] = next;
+    return next <= ceiling;
+}
+
+// Test hooks. Both take a caller-owned state and return primitives.
+public int activeKeys(rateState state) {
+    return state.keys.length;
+}
+
+public int countFor(rateState state, string key) {
+    for (int i = 0; i < state.keys.length; i++) {
+        if (state.keys[i] == key) { return state.counts[i]; }
+    }
+    return 0;
+}
+
+// Ceiling of windowMs / 1000 — the Retry-After hint dispatch writes on a 429.
+// At least one second so a rejected client is never told to retry instantly.
+public int retryAfterSeconds(int windowMs) {
+    if (windowMs < 1) { return 1; }
+    int seconds = (windowMs + 999) / 1000;
+    if (seconds < 1) { seconds = 1; }
+    return seconds;
+}

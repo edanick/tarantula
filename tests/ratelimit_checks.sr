@@ -1,0 +1,188 @@
+import * from fs;
+import * from config;
+import * from ratelimit;
+import * from site;
+
+// Rate-limit checks live in their own binary (tests9.srp). The bootstrap
+// compiler faults at startup when every concern is linked into one executable,
+// so this suite imports only fs, config, ratelimit and site.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+public void checkDefaultsAndParsing() {
+    rateLimitConfig defaults = new rateLimitConfig();
+    expect(!defaults.enabled, 1);
+    expect(defaults.windowMs == 60000, 2);
+    expect(defaults.maxRequests == 60, 3);
+    expect(defaults.keyHeader == "X-Forwarded-For", 4);
+
+    // A missing node keeps the constructor defaults (a site without a
+    // rate_limit object is simply unthrottled).
+    configNode absent = new configNode();
+    rateLimitConfig untouched = new rateLimitConfig();
+    ratelimit.configureInto(untouched, absent);
+    expect(untouched.windowMs == 60000, 5);
+    expect(untouched.maxRequests == 60, 6);
+    expect(!untouched.enabled, 7);
+
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, window_ms: 5000, max: 3, key_header: \" X-Client \" }");
+    rateLimitConfig parsed = new rateLimitConfig();
+    ratelimit.configureInto(parsed, node);
+    expect(parsed.enabled, 8);
+    expect(parsed.windowMs == 5000, 9);
+    expect(parsed.maxRequests == 3, 10);
+    // configureInto stores the header verbatim; clientKey does the trimming.
+    expect(parsed.keyHeader == " X-Client ", 11);
+
+    // Silent clamps: 8192 ms window, 100000 requests, 128 header chars.
+    string longHeader = "";
+    for (int i = 0; i < 200; i++) { longHeader += "x"; }
+    config.parseConfigInto(node, "{ enabled: true, window_ms: 60000, max: 500000, "
+        + "key_header: \"" + longHeader + "\" }");
+    rateLimitConfig clamped = new rateLimitConfig();
+    ratelimit.configureInto(clamped, node);
+    expect(clamped.windowMs == 8192, 12);
+    expect(clamped.maxRequests == 100000, 13);
+    expect(clamped.keyHeader.length == 128, 14);
+
+    // Same-module adopt copies every field.
+    rateLimitConfig adopted = new rateLimitConfig();
+    adopted.adopt(clamped);
+    expect(adopted.enabled == clamped.enabled, 15);
+    expect(adopted.windowMs == clamped.windowMs, 16);
+    expect(adopted.maxRequests == clamped.maxRequests, 17);
+    expect(adopted.keyHeader == clamped.keyHeader, 18);
+    printline("rate limit config defaults and parsing ok");
+}
+
+public void checkAllowResetAndDisable() {
+    rateLimitConfig cfg = new rateLimitConfig();
+    cfg.enabled = true;
+    cfg.windowMs = 1000;
+    cfg.maxRequests = 2;
+    rateState state = new rateState();
+
+    // First N requests pass, N+1 is refused, and every request is counted.
+    expect(ratelimit.allowInto(state, cfg, "alice", 100.0), 20);
+    expect(ratelimit.allowInto(state, cfg, "alice", 200.0), 21);
+    expect(!ratelimit.allowInto(state, cfg, "alice", 300.0), 22);
+    expect(ratelimit.countFor(state, "alice") == 3, 23);
+    expect(ratelimit.activeKeys(state) == 1, 24);
+
+    // Advancing now past the window resets that key's count to zero.
+    expect(ratelimit.allowInto(state, cfg, "alice", 1300.0), 25);
+    expect(ratelimit.countFor(state, "alice") == 1, 26);
+    expect(ratelimit.allowInto(state, cfg, "alice", 1400.0), 27);
+    expect(!ratelimit.allowInto(state, cfg, "alice", 1500.0), 28);
+    expect(ratelimit.countFor(state, "alice") == 3, 29);
+
+    // A disabled limiter is a no-op: it never counts and never denies.
+    rateLimitConfig off = new rateLimitConfig();
+    expect(ratelimit.allowInto(state, off, "alice", 1600.0), 30);
+    expect(ratelimit.countFor(state, "alice") == 3, 31);
+    expect(ratelimit.activeKeys(state) == 1, 32);
+    printline("rate limit fixed window and reset ok");
+}
+
+public void checkPerKeyIsolation() {
+    rateLimitConfig cfg = new rateLimitConfig();
+    cfg.enabled = true;
+    cfg.windowMs = 1000;
+    cfg.maxRequests = 1;
+    rateState state = new rateState();
+
+    expect(ratelimit.allowInto(state, cfg, "a", 10.0), 40);
+    expect(!ratelimit.allowInto(state, cfg, "a", 20.0), 41);
+    expect(ratelimit.allowInto(state, cfg, "b", 20.0), 42);
+    expect(ratelimit.countFor(state, "a") == 2, 43);
+    expect(ratelimit.countFor(state, "b") == 1, 44);
+    expect(ratelimit.activeKeys(state) == 2, 45);
+    expect(ratelimit.countFor(state, "missing") == 0, 46);
+    printline("rate limit per-key isolation ok");
+}
+
+public void checkClientKey() {
+    expect(ratelimit.clientKey("  X-Client-Value  ", "sid-1") == "X-Client-Value", 50);
+    expect(ratelimit.clientKey("   ", "sid-1") == "sid-1", 51);
+    expect(ratelimit.clientKey("", "sid-1") == "sid-1", 52);
+    expect(ratelimit.clientKey("", "") == "anonymous", 53);
+    expect(ratelimit.clientKey("   ", "   ") == "anonymous", 54);
+
+    string longKey = "";
+    for (int i = 0; i < 200; i++) { longKey += "z"; }
+    string bounded = ratelimit.clientKey(longKey, "sid-1");
+    expect(bounded.length == 128, 55);
+    printline("rate limit client key selection ok");
+}
+
+public void checkPruningBound() {
+    rateLimitConfig cfg = new rateLimitConfig();
+    cfg.enabled = true;
+    cfg.windowMs = 1000;
+    cfg.maxRequests = 1;
+    rateState state = new rateState();
+
+    for (int i = 0; i < 1024; i++) {
+        expect(ratelimit.allowInto(state, cfg, "k" + (string)i, 100.0), 60);
+    }
+    expect(ratelimit.activeKeys(state) == 1024, 61);
+
+    // Full store with no stale keys: the extra request is refused and the
+    // store never grows past its bound.
+    expect(!ratelimit.allowInto(state, cfg, "extra", 100.0), 62);
+    expect(ratelimit.activeKeys(state) == 1024, 63);
+
+    // Once the old windows have expired, the same request prunes them and
+    // gets a fresh slot.
+    expect(ratelimit.allowInto(state, cfg, "extra", 1200.0), 64);
+    expect(ratelimit.activeKeys(state) == 1, 65);
+    expect(ratelimit.countFor(state, "extra") == 1, 66);
+    expect(ratelimit.countFor(state, "k0") == 0, 67);
+    printline("rate limit pruning bound ok");
+}
+
+public void checkRetryHints() {
+    expect(ratelimit.retryAfterSeconds(0) == 1, 70);
+    expect(ratelimit.retryAfterSeconds(1) == 1, 71);
+    expect(ratelimit.retryAfterSeconds(999) == 1, 72);
+    expect(ratelimit.retryAfterSeconds(1000) == 1, 73);
+    expect(ratelimit.retryAfterSeconds(1001) == 2, 74);
+    expect(ratelimit.retryAfterSeconds(8192) == 9, 75);
+    printline("rate limit retry hints ok");
+}
+
+public void checkSiteWiring() {
+    fs.createDir("tests/output");
+    string manifest = configFile("ratelimit_site.cfg",
+        "{ domain: \"localhost\", port: 18089, "
+        + "rate_limit: { enabled: true, window_ms: 4000, max: 2, "
+        + "key_header: \"X-Client\" } }");
+    siteConfig cfg = new siteConfig();
+    site.readInto(cfg, manifest);
+    expect(cfg.rateLimit.enabled, 80);
+    expect(cfg.rateLimit.windowMs == 4000, 81);
+    expect(cfg.rateLimit.maxRequests == 2, 82);
+    expect(cfg.rateLimit.keyHeader == "X-Client", 83);
+
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(cfg);
+    expect(adopted.rateLimit.enabled, 84);
+    expect(adopted.rateLimit.windowMs == 4000, 85);
+    expect(adopted.rateLimit.keyHeader == "X-Client", 86);
+
+    siteConfig bare = new siteConfig();
+    site.readInto(bare, configFile("ratelimit_absent.cfg", "{ domain: \"localhost\" }"));
+    expect(!bare.rateLimit.enabled, 87);
+    expect(bare.rateLimit.windowMs == 60000, 88);
+    printline("rate limit site config wiring ok");
+}

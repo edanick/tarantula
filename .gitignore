@@ -25,3 +25,6 @@ tests/output/security_*.cfg
 # Error-page test fixtures, written at runtime by tests8.srp
 tests/output/error_*.cfg
 tests/output/error_*.html
+
+# Rate-limit test fixtures, written at runtime by tests9.srp
+tests/output/ratelimit_*.cfg

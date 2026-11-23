@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_ratelimit",
+    entry: "tests/ratelimit_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/ratelimit_tests.exe"
+}

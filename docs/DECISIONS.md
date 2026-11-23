@@ -15,6 +15,7 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §7 / §11 — `cors` | **A site-level exact allow-list, answered before routing.** `cors` lives in the site manifest with `origins`, `methods`, `headers` and `credentials`; no key means no CORS headers (never `*`). An `OPTIONS` with `Origin` and `Access-Control-Request-Method` is short-circuited by the server (`204`/`403`). Per-route policy is deliberately not added. | `src/site.sr` → `readCors`; `src/security.sr` → `handlePreflightInto`/`applyInto`; `src/dispatch.sr` → `handle` |
 | §7 / §12 — `security_headers` | **A fixed default set plus config overrides, applied to every response.** CSP, `X-Content-Type-Options`, framing and referrer policy are always emitted; a configured key replaces the default of that name and extra keys are added. HSTS is emitted only when a `tls` object is present. TLS termination itself is still out of scope. | `src/site.sr` → `readSecurityHeaders`; `src/security.sr` → `applyInto`; `src/dispatch.sr` → `handle` |
 | §11 — error handling | **Safe static bodies plus site-configured pages, with a bounded 5xx body hook.** `error_pages` maps a code string to a bounded file read at config time; missing files fall back to a fixed safe body. `error_route` is an optional handler path used only for the 5xx dispatch emits today (`501`), interpreted against a probe response so only its body is reused. No JSON error shape, content negotiation, exception catcher or core std change. | `src/errors.sr` → `reasonPhrase`/`errorBody`/`loadPageInto`/`bodyFor`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `handle`/`sendServerError` |
+| §7 / §11 — `rate_limit` | **A fixed window in the server, keyed by a bounded client string, enforced before routing.** The site manifest carries `enabled`, `window_ms`, `max` and `key_header`; `siteConfig` holds the parsed policy, and `dispatch` owns one in-memory counter store per process. Keys, window, request count and key length are silently clamped. Excess requests get `429` with `Retry-After` and the configured or safe error body. In-memory and per-process — no distributed store, no token bucket, no sliding window, no quotas. | `src/ratelimit.sr` → `configureInto`/`allowInto`/`clientKey`/`activeKeys`/`countFor`/`retryAfterSeconds`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier and TLS are **not** part of this slice, and only the
@@ -35,10 +36,12 @@ deliberately unimplemented; the exact executed subset is listed in
 CORS are now implemented as described above, including the preflight
 short-circuit. Error handling is now implemented as described above: safe
 default 4xx/5xx bodies, bounded site-configured error pages and a bounded 5xx
-body hook. The `tls` key remains a **configuration flag only**: HSTS is
-emitted when it is present, but there is no TLS listener, certificate load or
-handshake. Rate limiting, request ids, metrics, JSON error bodies and the
-client dialect are still out of scope.
+body hook. Rate limiting is now implemented too: a bounded fixed-window
+counter store enforced before routing, with `429` and `Retry-After` on excess
+requests; its counters are in memory and per process only. The `tls` key
+remains a **configuration flag only**: HSTS is emitted when it is present, but
+there is no TLS listener, certificate load or handshake. Request ids, metrics,
+JSON error bodies, quotas and the client dialect are still out of scope.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -89,8 +92,8 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all eight manifests, including the
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all nine manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -118,6 +121,19 @@ These are not owner decisions; they are facts a reader needs to know.
   calls it. `errors.readBounded` uses `fs.read`, checks `raw.length` before
   materializing a string, and caps a configured page at 64 KiB. Both servers
   were built and smoke-tested with a real `error_pages` file.
+- **The rate limiter crosses no module boundary badly.** `src/ratelimit.sr`
+  exports only primitives and caller-owned instances: `configureInto` fills a
+  caller-owned config, `allowInto` mutates a caller-owned store, and the tests
+  read counters through `activeKeys`/`countFor`. `rateState.adopt` deep-copies
+  the three parallel arrays so the local `dispatch` mutates is independent of
+  its module singleton on either core compiler. The module clock is the
+  `time.now()` value the caller passes in — there are no timers or threads.
+- **A configured `window_ms` is clamped to 8192 ms.** The constructor default
+  is 60000 ms and is kept when there is no `rate_limit` object, but any window
+  read from a config object is silently capped at 8192 ms (8.192 s), the
+  project's standard bounded-input size. `Retry-After` is the ceiling of that
+  clamped window in seconds, hence 9 for a configured 60000 ms. As with other
+  statuses the core does not phrase, the wire line reads `429 OK`.
 - **Module globals are read-only.** A primitive counter cannot be assigned to
   a global; `src/handler.sr` keeps its unsupported-line counter in a global
   *instance* and mutates it through a method (the `session.sr`/`http_server.sr`

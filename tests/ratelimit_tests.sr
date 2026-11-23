@@ -1,0 +1,14 @@
+import * from ratelimit_checks;
+
+// Rate-limit checks live in their own binary (tests9.srp); the bootstrap
+// compiler faults at startup when every concern is linked into one executable.
+void main() {
+    ratelimit_checks.checkDefaultsAndParsing();
+    ratelimit_checks.checkAllowResetAndDisable();
+    ratelimit_checks.checkPerKeyIsolation();
+    ratelimit_checks.checkClientKey();
+    ratelimit_checks.checkPruningBound();
+    ratelimit_checks.checkRetryHints();
+    ratelimit_checks.checkSiteWiring();
+    printline("all rate limit checks passed");
+}

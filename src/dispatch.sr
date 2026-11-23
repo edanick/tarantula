@@ -7,6 +7,8 @@ import * from session;
 import * from handler;
 import * from security;
 import * from errors;
+import * from ratelimit;
+import * from time;
 
 mod export dispatch;
 
@@ -17,6 +19,13 @@ mod export dispatch;
 private siteConfig currentSite = new siteConfig();
 private cacheStore currentCache = new cacheStore();
 private handlerProgram currentHandler = new handlerProgram();
+
+// Rate limiting keeps one live, in-memory counter store per server process.
+// It starts empty on every configure/restart and is never persisted. The
+// policy is the already-parsed site config; both are module singletons and are
+// only ever copied into caller-owned locals before a cross-module call.
+private rateState currentRateState = new rateState();
+private rateLimitConfig currentRateConfig = new rateLimitConfig();
 
 public int configuredPort() {
     return currentSite.port;
@@ -29,6 +38,14 @@ public void configure(string manifestFile) {
     siteConfig loadedSite = new siteConfig();
     site.readInto(loadedSite, manifestFile);
     currentSite.adopt(loadedSite);
+
+    // Copy the policy the site reader already parsed; start a fresh counter
+    // store. Both globals are filled through same-module adopt methods.
+    rateLimitConfig loadedRateConfig = new rateLimitConfig();
+    loadedRateConfig.adopt(loadedSite.rateLimit);
+    currentRateConfig.adopt(loadedRateConfig);
+    rateState freshRateState = new rateState();
+    currentRateState.adopt(freshRateState);
 
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
@@ -94,6 +111,27 @@ private void sendServerError(response res, errorPages pages, siteConfig cfg,
     res.send(errors.bodyFor(pages, code));
 }
 
+// Rate-limit preflight. Runs after CORS preflight and the security-header
+// setup, before routing or static serving. The caller passes a LOCAL copy of
+// the counter store and the policy, so the only module-global touched is
+// `session.currentId()` (a primitive read). The local is adopted back by the
+// caller when this returns true.
+private bool checkRateLimit(rateState localState, rateLimitConfig cfg,
+                            response res, errorPages pages) {
+    string headerValue = http_server.requestHeader(cfg.keyHeader);
+    string key = ratelimit.clientKey(headerValue, session.currentId());
+    float64 now = time.now();
+    if (ratelimit.allowInto(localState, cfg, key, now)) { return true; }
+
+    // std `response.status(n)` knows only 404/500/405/301, so this line reads
+    // "429 OK" (documented, core std deliberately unchanged). The numeric
+    // status, the Retry-After hint and the safe error body are all correct.
+    res.status(429);
+    res.header("Retry-After", (string)ratelimit.retryAfterSeconds(cfg.windowMs));
+    res.send(errors.bodyFor(pages, 429));
+    return false;
+}
+
 public void handle(request req, response res) {
     // Every request gets a session before any response is written, including
     // 304/404/405 paths, so a first visit always receives its cookie. The
@@ -128,11 +166,24 @@ public void handle(request req, response res) {
         return;
     }
 
-    // Every normal response — 200, 304, 404, 405, 501 — carries the default
-    // security headers and any configured overrides. Header order in the
+    // Every normal response — 200, 304, 404, 405, 429, 501 — carries the
+    // default security headers and any configured overrides. Header order in the
     // serialized response does not matter; they only have to be on `res`
     // before the first status/send call.
     security.applyInto(res, localSite, origin);
+
+    // Rate limiting is the last preflight before routing. OPTIONS preflights
+    // already returned above; health/metrics paths would be added before this
+    // block when they exist. Copy the module globals into locals, run the
+    // bounded check, then adopt the updated local store back.
+    rateLimitConfig rateCfg = new rateLimitConfig();
+    rateCfg.adopt(currentRateConfig);
+    if (rateCfg.enabled) {
+        rateState rateLocal = new rateState();
+        rateLocal.adopt(currentRateState);
+        if (!checkRateLimit(rateLocal, rateCfg, res, pages)) { return; }
+        currentRateState.adopt(rateLocal);
+    }
 
     routeMatch routeFound = new routeMatch();
     router.matchRouteInto(localSite.routes, rawPath, method, routeFound);
