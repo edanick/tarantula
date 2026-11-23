@@ -1,0 +1,525 @@
+import * from fs;
+import * from hash;
+import * from cache;
+import * from config;
+
+mod export client;
+
+// Client dialect: a BOUNDED Silver -> JavaScript translator, bundler and
+// cache-aware build step (SPEC 4.3, 13, 15 step 5).
+//
+// This is PROPOSAL A from SPEC 4.3: Tarantula owns a small, exact front-end.
+// It is NOT a Silver compiler and it deliberately does not touch the separate
+// `transpiler/` project (whose front-end does not parse Silver). Anything the
+// subset below does not recognise is SKIPPED and COUNTED in
+// `bundleResult.rejectedLines`; it is never guessed at and never silently
+// emitted as wrong JavaScript.
+//
+// ---------------------------------------------------------------------------
+// THE EXACT SUPPORTED SUBSET (one source line -> zero or one JS line)
+// ---------------------------------------------------------------------------
+//   mod export <name>;                       -> skipped (no output, no reject)
+//   import * from <name>;                    -> skipped (order comes from cfg)
+//   (blank line)                             -> skipped
+//   // <comment>                             -> skipped
+//   public void <n>(<int|string|bool> <a>,..){ -> function <n>(<a>,..) {
+//   <int|string|bool> <n> = <literal>;       -> let <n> = <literal>;
+//        literal = integer | "quoted" | true | false
+//   <n> = <literal-or-name>;                 -> copied verbatim
+//   <n>++;                                   -> copied verbatim
+//   <n> += <integer>;                        -> copied verbatim
+//   return;                                  -> copied verbatim
+//   printline(<literal-or-name>);            -> console.log(<literal-or-name>);
+//   if (<name> == <literal-or-name>) {       -> if (<name> == <value>) {
+//   else {                                   -> else {
+//   }                                        -> copied (brace depth tracked)
+//   document.getById("<id>").text = <value>; -> document.getElementById("<id>").textContent = <value>;
+//
+// NOT in the subset (each is skipped and counted): closures, classes, string
+// interpolation, casts, string concatenation, arrays, loops, try/catch,
+// method calls, `request`/`response`, file I/O, and every other line.
+//
+// Emitted lines are trimmed, indented by four spaces per opening brace, and
+// joined with a single "\n" (no trailing newline). Source concatenation joins
+// module JS with one "\n" in CONFIG ORDER, so output is deterministic
+// (SPEC 13.1 / NCI-12). Minification removes `//` lines and collapses runs of
+// spaces/tabs outside double-quoted string literals, preserving literal bytes.
+//
+// Bounds: <=32 sources, <=128 chars per source path, <=128 chars for the
+// bundle URL path, <=262144 source chars per module, <=2000 lines per module,
+// <=1 MiB translated JS per module. No C/C++, no shells, no FFI, no processes.
+
+class clientConfig {
+    public bool enabled;
+    public string bundlePath;
+    public string[] sources;
+    public bool minify;
+
+    construct {
+        this.enabled = false;
+        this.bundlePath = "app.js";
+        this.sources = [];
+        this.minify = true;
+    }
+
+    public void adopt(clientConfig other) {
+        this.enabled = other.enabled;
+        this.bundlePath = other.bundlePath;
+        this.sources = other.sources;
+        this.minify = other.minify;
+    }
+}
+
+class bundleResult {
+    public string javascript;
+    public string[] sourcePaths;
+    public int rejectedLines;
+
+    construct {
+        this.javascript = "";
+        this.sourcePaths = [];
+        this.rejectedLines = 0;
+    }
+
+    public void adopt(bundleResult other) {
+        this.javascript = other.javascript;
+        this.sourcePaths = other.sourcePaths;
+        this.rejectedLines = other.rejectedLines;
+    }
+}
+
+class jsTranslateResult {
+    public string javascript;
+    public int rejected;
+
+    construct {
+        this.javascript = "";
+        this.rejected = 0;
+    }
+}
+
+// ---- bounded string helpers (all names unique project-wide) ---------------
+
+private string clientSlice(string text, int start, int endExclusive) {
+    string tail = text.substr(start);
+    return tail.substr(0, endExclusive - start);
+}
+
+private string[] clientSplitLines(string text) {
+    string[] lines = [];
+    int start = 0;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '\n') {
+            lines.push(clientSlice(text, start, i));
+            start = i + 1;
+        }
+    }
+    lines.push(text.substr(start));
+    return lines;
+}
+
+private string[] clientSplitCommas(string text) {
+    string[] parts = [];
+    if (text.length == 0) { return parts; }
+    int start = 0;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == ',') {
+            parts.push(clientSlice(text, start, i));
+            start = i + 1;
+        }
+    }
+    parts.push(text.substr(start));
+    return parts;
+}
+
+private int clientLastSpace(string text) {
+    int result = -1;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == ' ') { result = i; }
+    }
+    return result;
+}
+
+private bool clientAllDigits(string text) {
+    if (text.length == 0) { return false; }
+    for (int i = 0; i < text.length; i++) {
+        char c = text[i];
+        if (c < '0' || c > '9') { return false; }
+    }
+    return true;
+}
+
+private bool clientIsIdentifier(string text) {
+    if (text.length == 0) { return false; }
+    char first = text[0];
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_')) {
+        return false;
+    }
+    for (int i = 1; i < text.length; i++) {
+        char c = text[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+private bool clientIsQuoted(string text) {
+    if (text.length < 2) { return false; }
+    if (text[0] != '"') { return false; }
+    if (text[text.length - 1] != '"') { return false; }
+    return true;
+}
+
+private bool clientIsLiteral(string text) {
+    if (text == "true" || text == "false") { return true; }
+    if (clientAllDigits(text)) { return true; }
+    return clientIsQuoted(text);
+}
+
+private bool clientIsValue(string text) {
+    if (clientIsLiteral(text)) { return true; }
+    return clientIsIdentifier(text);
+}
+
+// ---- config parsing -------------------------------------------------------
+
+private bool clientSourcePathValid(string path) {
+    if (path.length == 0 || path.length > 128) { return false; }
+    if (path[0] == '/' || path[0] == '\\') { return false; }
+    if (path.indexOf("..") >= 0) { return false; }
+    if (path.indexOf(":") >= 0) { return false; }
+    for (int i = 0; i < path.length; i++) {
+        if (path[i] < ' ') { return false; }
+    }
+    return true;
+}
+
+private string clientBundlePath(string raw) {
+    string p = raw.trim();
+    while (p.length > 0 && p[0] == '/') { p = p.substr(1); }
+    while (p.length > 0 && p[p.length - 1] == '/') { p = p.substr(0, p.length - 1); }
+    if (p.length == 0 || p.length > 128) { return "app.js"; }
+    if (p.indexOf("..") >= 0 || p.indexOf("\\") >= 0 || p.indexOf(":") >= 0) { return "app.js"; }
+    return p;
+}
+
+public void configureClientInto(clientConfig cfg, configNode node) {
+    if (node.kind != "object") { return; }
+    cfg.enabled = node.field("enabled").boolValue(false);
+    string rawBundle = node.field("bundle_path").stringValue();
+    if (rawBundle.length > 0) { cfg.bundlePath = clientBundlePath(rawBundle); }
+    cfg.minify = node.field("minify").boolValue(true);
+
+    configNode sourcesNode = node.field("sources");
+    if (sourcesNode.kind != "array") { return; }
+    int count = sourcesNode.vals.length;
+    if (count > 32) { count = 32; }
+    for (int i = 0; i < count; i++) {
+        string path = sourcesNode.vals[i].stringValue();
+        if (!clientSourcePathValid(path)) { continue; }
+        cfg.sources.push(path);
+    }
+}
+
+// ---- line translation -----------------------------------------------------
+
+private string clientFunctionHeader(string line) {
+    int open = line.indexOf("(");
+    int close = line.indexOf(")");
+    if (open < 12 || close <= open) { return ""; }
+    string name = line.substr(12);
+    name = name.substr(0, open - 12).trim();
+    if (!clientIsIdentifier(name)) { return ""; }
+    if (line.substr(close + 1).trim() != "{") { return ""; }
+    string params = line.substr(open + 1);
+    params = params.substr(0, close - open - 1);
+    string[] items = clientSplitCommas(params);
+    string args = "";
+    for (int i = 0; i < items.length; i++) {
+        string p = items[i].trim();
+        if (p.length == 0) { return ""; }
+        int sp = clientLastSpace(p);
+        if (sp <= 0) { return ""; }
+        string type = p.substr(0, sp);
+        string arg = p.substr(sp + 1).trim();
+        if (type != "int" && type != "string" && type != "bool") { return ""; }
+        if (!clientIsIdentifier(arg)) { return ""; }
+        if (args.length > 0) { args = args + ", "; }
+        args = args + arg;
+    }
+    return "function " + name + "(" + args + ") {";
+}
+
+private string clientIfHeader(string line) {
+    if (!line.endsWith(") {")) { return ""; }
+    string inner = line.substr(4);
+    inner = inner.substr(0, line.length - 7);
+    int eq = inner.indexOf(" == ");
+    if (eq <= 0) { return ""; }
+    string left = inner.substr(0, eq);
+    string right = inner.substr(eq + 4).trim();
+    if (!clientIsIdentifier(left)) { return ""; }
+    if (!clientIsValue(right)) { return ""; }
+    return "if (" + left + " == " + right + ") {";
+}
+
+private string clientSimpleLine(string line) {
+    if (line.startsWith("int ") || line.startsWith("string ") || line.startsWith("bool ")) {
+        int eq = line.indexOf(" = ");
+        if (eq > 0 && line.endsWith(";")) {
+            int typeEnd = line.indexOf(" ");
+            string name = line.substr(typeEnd + 1);
+            name = name.substr(0, eq - typeEnd - 1).trim();
+            string rhs = line.substr(eq + 3);
+            rhs = rhs.substr(0, rhs.length - 1).trim();
+            if (clientIsIdentifier(name) && clientIsLiteral(rhs)) {
+                return "let " + name + " = " + rhs + ";";
+            }
+        }
+        return "";
+    }
+    if (line == "return;") { return "return;"; }
+    if (line.endsWith("++;")) {
+        string incName = line.substr(0, line.length - 3);
+        if (clientIsIdentifier(incName)) { return line; }
+        return "";
+    }
+    int plus = line.indexOf(" += ");
+    if (plus > 0 && line.endsWith(";")) {
+        string addName = line.substr(0, plus);
+        string addRhs = line.substr(plus + 4);
+        addRhs = addRhs.substr(0, addRhs.length - 1).trim();
+        if (clientIsIdentifier(addName) && clientAllDigits(addRhs)) { return line; }
+        return "";
+    }
+    if (line.startsWith("printline(") && line.endsWith(");")) {
+        string inside = line.substr(10);
+        inside = inside.substr(0, line.length - 12).trim();
+        if (!clientIsValue(inside)) { return ""; }
+        return "console.log(" + inside + ");";
+    }
+    if (line.startsWith("document.getById(")) {
+        int marker = line.indexOf("\").text = ");
+        if (marker > 17 && line.endsWith(";")) {
+            string idPart = line.substr(17);
+            idPart = idPart.substr(0, marker + 1 - 17);
+            string domValue = line.substr(marker + 9);
+            domValue = domValue.substr(0, domValue.length - 1).trim();
+            if (clientIsQuoted(idPart) && clientIsValue(domValue)) {
+                return "document.getElementById(" + idPart + ").textContent = " + domValue + ";";
+            }
+        }
+        return "";
+    }
+    int assign = line.indexOf(" = ");
+    if (assign > 0 && line.endsWith(";")) {
+        string assignName = line.substr(0, assign);
+        string assignRhs = line.substr(assign + 3);
+        assignRhs = assignRhs.substr(0, assignRhs.length - 1).trim();
+        if (clientIsIdentifier(assignName) && clientIsValue(assignRhs)) { return line; }
+        return "";
+    }
+    return "";
+}
+
+// Caller-owned scanner: one instance per source, no module globals.
+class jsScanner {
+    public string[] outLines;
+    public int rejected;
+    public int depth;
+
+    construct {
+        this.outLines = [];
+        this.rejected = 0;
+        this.depth = 0;
+    }
+
+    private void jsEmit(string text) {
+        string indent = "";
+        for (int k = 0; k < this.depth; k++) { indent = indent + "    "; }
+        this.outLines.push(indent + text);
+    }
+
+    public string jsOutput() {
+        return this.outLines.join("\n");
+    }
+
+    public void jsAccept(string line) {
+        if (line.length == 0) { return; }
+        if (line.startsWith("//")) { return; }
+        if (line.startsWith("mod export ")) { return; }
+        if (line.startsWith("import ")) { return; }
+        if (line == "}") {
+            if (this.depth > 0) { this.depth--; }
+            this.jsEmit("}");
+            return;
+        }
+        if (line == "else {") {
+            this.jsEmit("else {");
+            this.depth++;
+            return;
+        }
+        if (line.startsWith("public void ")) {
+            string head = clientFunctionHeader(line);
+            if (head.length == 0) { this.rejected++; return; }
+            this.jsEmit(head);
+            this.depth++;
+            return;
+        }
+        if (line.startsWith("if (")) {
+            string condition = clientIfHeader(line);
+            if (condition.length == 0) { this.rejected++; return; }
+            this.jsEmit(condition);
+            this.depth++;
+            return;
+        }
+        string simple = clientSimpleLine(line);
+        if (simple.length == 0) { this.rejected++; return; }
+        this.jsEmit(simple);
+    }
+}
+
+private void clientTranslateInto(jsTranslateResult target, string source) {
+    jsScanner scanner = new jsScanner();
+    string[] lines = clientSplitLines(source);
+    int limit = lines.length;
+    if (limit > 2000) { limit = 2000; }
+    for (int i = 0; i < limit; i++) {
+        scanner.jsAccept(lines[i].trim());
+    }
+    if (lines.length > 2000) { scanner.rejected += lines.length - 2000; }
+    target.javascript = scanner.jsOutput();
+    if (target.javascript.length > 1048576) {
+        target.javascript = target.javascript.substr(0, 1048576);
+    }
+    target.rejected = scanner.rejected;
+}
+
+// ---- minification (string-literal aware) ----------------------------------
+
+private bool clientLineIsComment(string line) {
+    int i = 0;
+    while (i < line.length && (line[i] == ' ' || line[i] == '\t')) { i++; }
+    if (i + 1 < line.length && line[i] == '/' && line[i + 1] == '/') { return true; }
+    return false;
+}
+
+private string clientCollapseLine(string line) {
+    string result = "";
+    bool inString = false;
+    bool atStart = true;
+    int i = 0;
+    while (i < line.length) {
+        char c = line[i];
+        if (inString) {
+            result = result + c;
+            if (c == '\\' && i + 1 < line.length) {
+                result = result + line[i + 1];
+                i += 2;
+                continue;
+            }
+            if (c == '"') { inString = false; }
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            inString = true;
+            result = result + c;
+            atStart = false;
+            i++;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            if (atStart) { i++; continue; }
+            result = result + ' ';
+            while (i < line.length && (line[i] == ' ' || line[i] == '\t')) { i++; }
+            continue;
+        }
+        result = result + c;
+        atStart = false;
+        i++;
+    }
+    if (result.length > 0 && result[result.length - 1] == ' ') {
+        result = result.substr(0, result.length - 1);
+    }
+    return result;
+}
+
+private void clientMinifyInto(bundleResult result) {
+    string[] lines = clientSplitLines(result.javascript);
+    string[] kept = [];
+    for (int i = 0; i < lines.length; i++) {
+        if (clientLineIsComment(lines[i])) { continue; }
+        kept.push(clientCollapseLine(lines[i]));
+    }
+    result.javascript = kept.join("\n");
+}
+
+// ---- public build / serving helpers --------------------------------------
+
+private string clientJoin(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+public void buildBundleInto(bundleResult result, clientConfig cfg, string siteRoot,
+                            cacheStore store) {
+    result.javascript = "";
+    result.sourcePaths = [];
+    result.rejectedLines = 0;
+    if (!cfg.enabled) { return; }
+
+    int count = cfg.sources.length;
+    if (count > 32) { count = 32; }
+    string[] pieces = [];
+    for (int i = 0; i < count; i++) {
+        string relative = cfg.sources[i];
+        if (!clientSourcePathValid(relative)) { continue; }
+        string fullPath = clientJoin(siteRoot, relative);
+        string key = relative.replace("\\", "_").replace("/", "_");
+        if (key.length > 200) { key = key.substr(0, 200); }
+        string recordPath = store.recordPath(store.clientDir, key);
+        string artifactPath = store.artifactPath(store.clientDir, key);
+        string rejectPath = store.artifactPath(store.clientDir, key + ".rejected");
+
+        // The self-host compiler's fs.readString throws on a missing file, so
+        // only ask the cache when all three files exist. A missing record or
+        // artifact is simply a cold build.
+        bool fresh = false;
+        if (fs.exists(recordPath) && fs.exists(artifactPath) && fs.exists(rejectPath)) {
+            fresh = cache.isFresh(fullPath, recordPath);
+        }
+        jsTranslateResult translated = new jsTranslateResult();
+        if (fresh) {
+            translated.javascript = fs.readString(artifactPath);
+            string savedCount = fs.readString(rejectPath);
+            if (savedCount.length > 0) { translated.rejected = (int)savedCount; }
+        } else {
+            string source = fs.readString(fullPath);
+            if (source.length > 262144) { source = source.substr(0, 262144); }
+            clientTranslateInto(translated, source);
+            fs.writeString(artifactPath, translated.javascript);
+            fs.writeString(rejectPath, (string)translated.rejected);
+            cache.recordSource(fullPath, recordPath);
+        }
+        result.sourcePaths.push(relative);
+        result.rejectedLines += translated.rejected;
+        pieces.push(translated.javascript);
+    }
+
+    result.javascript = pieces.join("\n");
+    if (cfg.minify) { clientMinifyInto(result); }
+}
+
+public string bundleContentType() {
+    return "application/javascript";
+}
+
+public string bundleEtag(bundleResult result) {
+    return (string)hash.fnv1(result.javascript);
+}

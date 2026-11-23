@@ -1,0 +1,7 @@
+mod export smoke_two;
+
+public void finish(string label) {
+    printline(label);
+    document.getById("done").text = label;
+    return;
+}

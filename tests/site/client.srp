@@ -1,0 +1,17 @@
+{
+    name: "client_smoke",
+    domain: "localhost",
+    port: 18095,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    rate_limit: { enabled: true, window_ms: 60000, max: 1, key_header: "X-Client" },
+    client: {
+        enabled: true,
+        bundle_path: "app.js",
+        sources: ["client/smoke_one.sr", "client/smoke_two.sr"],
+        minify: true
+    },
+    routes: [],
+    output: "client_smoke.exe"
+}

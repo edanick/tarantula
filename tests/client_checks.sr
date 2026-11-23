@@ -1,0 +1,269 @@
+import * from fs;
+import * from hash;
+import * from cache;
+import * from config;
+import * from client;
+
+// Bounded client-dialect checks: exact translation, rejection counting,
+// deterministic builds, minification, config-order concatenation, FNV-1 + size
+// cache reuse/invalidation, ETag stability and config parsing/defaults.
+// A new binary (tests15.srp) keeps the module set small on the bootstrap
+// compiler. All writes go to tests/output/.
+
+private string sourceOne = "tests/fixtures/client/one.sr";
+private string sourceTwo = "tests/fixtures/client/two.sr";
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private void clientClearCacheFor(cacheStore store, string key) {
+    string artifact = store.artifactPath(store.clientDir, key);
+    string record = store.recordPath(store.clientDir, key);
+    string rejected = store.artifactPath(store.clientDir, key + ".rejected");
+    if (fs.exists(artifact)) { fs.delete(artifact); }
+    if (fs.exists(record)) { fs.delete(record); }
+    if (fs.exists(rejected)) { fs.delete(rejected); }
+}
+
+private cacheStore clientTestStore() {
+    cacheStore store = new cacheStore();
+    store.clientDir = "tests/output";
+    return store;
+}
+
+private string expectedOne() {
+    return "function increment(amount, label) {\n"
+        + "    let count = 0;\n"
+        + "    let active = true;\n"
+        + "    let text = \"hello  world\";\n"
+        + "    count += 2;\n"
+        + "    count++;\n"
+        + "    console.log(label);\n"
+        + "    if (count == 5) {\n"
+        + "        document.getElementById(\"counter\").textContent = text;\n"
+        + "    }\n"
+        + "    else {\n"
+        + "        return;\n"
+        + "    }\n"
+        + "}";
+}
+
+private string expectedTwo() {
+    return "function reset(message, flag) {\n"
+        + "    let title = \"a  b\";\n"
+        + "    title = message;\n"
+        + "    console.log(title);\n"
+        + "    document.getElementById(\"title\").textContent = title;\n"
+        + "    return;\n"
+        + "}";
+}
+
+private string expectedOneMin() {
+    return "function increment(amount, label) {\n"
+        + "let count = 0;\n"
+        + "let active = true;\n"
+        + "let text = \"hello  world\";\n"
+        + "count += 2;\n"
+        + "count++;\n"
+        + "console.log(label);\n"
+        + "if (count == 5) {\n"
+        + "document.getElementById(\"counter\").textContent = text;\n"
+        + "}\n"
+        + "else {\n"
+        + "return;\n"
+        + "}\n"
+        + "}";
+}
+
+public void checkConfigDefaultsAndParse() {
+    configNode missing = config.parseConfigText("{}");
+    clientConfig defaults = new clientConfig();
+    client.configureClientInto(defaults, missing);
+    expect(!defaults.enabled, 300);
+    expect(defaults.bundlePath == "app.js", 301);
+    expect(defaults.minify, 302);
+    expect(defaults.sources.length == 0, 303);
+
+    string text = "{ enabled: true, bundle_path: \"/assets/app.js/\", minify: false, "
+        + "sources: [\"a.sr\", \"../bad.sr\", \"C:\\\\bad.sr\", \"/abs.sr\", \"b.sr\"] }";
+    configNode node = config.parseConfigText(text);
+    clientConfig parsed = new clientConfig();
+    client.configureClientInto(parsed, node);
+    expect(parsed.enabled, 304);
+    expect(parsed.bundlePath == "assets/app.js", 305);
+    expect(!parsed.minify, 306);
+    expect(parsed.sources.length == 2, 307);
+    expect(parsed.sources[0] == "a.sr", 308);
+    expect(parsed.sources[1] == "b.sr", 309);
+
+    clientConfig copied = new clientConfig();
+    copied.adopt(parsed);
+    expect(copied.enabled && copied.bundlePath == parsed.bundlePath
+           && copied.minify == parsed.minify
+           && copied.sources.length == 2, 310);
+
+    // Bound: at most 32 sources are kept.
+    string many = "{ sources: [";
+    for (int i = 0; i < 40; i++) {
+        if (i > 0) { many = many + ","; }
+        many = many + "\"s" + (string)i + ".sr\"";
+    }
+    many = many + "] }";
+    clientConfig bounded = new clientConfig();
+    client.configureClientInto(bounded, config.parseConfigText(many));
+    expect(bounded.sources.length == 32, 311);
+    printline("client config checks ok");
+}
+
+public void checkExactTranslation() {
+    cacheStore store = clientTestStore();
+    clientClearCacheFor(store, "tests_fixtures_client_one.sr");
+    clientClearCacheFor(store, "tests_fixtures_client_two.sr");
+
+    clientConfig cfg = new clientConfig();
+    cfg.enabled = true;
+    cfg.minify = false;
+    cfg.sources.push(sourceOne);
+
+    bundleResult result = new bundleResult();
+    client.buildBundleInto(result, cfg, "", store);
+    expect(result.javascript == expectedOne(), 320);
+    expect(result.rejectedLines == 0, 321);
+    expect(result.sourcePaths.length == 1, 322);
+    expect(result.sourcePaths[0] == sourceOne, 323);
+
+    clientConfig cfgTwo = new clientConfig();
+    cfgTwo.enabled = true;
+    cfgTwo.minify = false;
+    cfgTwo.sources.push(sourceTwo);
+    bundleResult second = new bundleResult();
+    client.buildBundleInto(second, cfgTwo, "", store);
+    expect(second.javascript == expectedTwo(), 324);
+    expect(second.rejectedLines == 0, 325);
+    printline("client exact translation checks ok");
+}
+
+public void checkRejectionCounting() {
+    fs.createDir("tests/output");
+    string path = "tests/output/client_unsupported.sr";
+    fs.writeString(path, "mod export probe;\n"
+        + "public void run() {\n"
+        + "    for (int i = 0; i < 3; i++) {\n"
+        + "        printline(i);\n"
+        + "    }\n"
+        + "}\n");
+
+    cacheStore store = clientTestStore();
+    clientClearCacheFor(store, "tests_output_client_unsupported.sr");
+    clientConfig cfg = new clientConfig();
+    cfg.enabled = true;
+    cfg.minify = false;
+    cfg.sources.push(path);
+    bundleResult result = new bundleResult();
+    client.buildBundleInto(result, cfg, "", store);
+    expect(result.rejectedLines == 1, 330);
+    expect(result.javascript.indexOf("for (") < 0, 331);
+    expect(result.javascript.indexOf("function run() {") >= 0, 332);
+
+    // The count survives a cached rebuild (sidecar next to the artifact).
+    bundleResult cached = new bundleResult();
+    client.buildBundleInto(cached, cfg, "", store);
+    expect(cached.javascript == result.javascript, 333);
+    expect(cached.rejectedLines == 1, 334);
+    printline("client rejection checks ok");
+}
+
+public void checkMinifyAndOrder() {
+    cacheStore store = clientTestStore();
+    clientClearCacheFor(store, "tests_fixtures_client_one.sr");
+    clientClearCacheFor(store, "tests_fixtures_client_two.sr");
+
+    clientConfig plain = new clientConfig();
+    plain.enabled = true;
+    plain.minify = false;
+    plain.sources.push(sourceOne);
+    plain.sources.push(sourceTwo);
+    bundleResult both = new bundleResult();
+    client.buildBundleInto(both, plain, "", store);
+    expect(both.javascript == expectedOne() + "\n" + expectedTwo(), 340);
+    expect(both.sourcePaths.length == 2, 341);
+    expect(both.sourcePaths[0] == sourceOne, 342);
+    expect(both.sourcePaths[1] == sourceTwo, 343);
+
+    clientConfig small = new clientConfig();
+    small.enabled = true;
+    small.minify = true;
+    small.sources.push(sourceOne);
+    bundleResult minified = new bundleResult();
+    client.buildBundleInto(minified, small, "", store);
+    expect(minified.javascript == expectedOneMin(), 344);
+    expect(minified.javascript.indexOf("\"hello  world\"") >= 0, 345);
+
+    // Reversed config order changes the bundle: order is the contract.
+    clientConfig reversed = new clientConfig();
+    reversed.enabled = true;
+    reversed.minify = false;
+    reversed.sources.push(sourceTwo);
+    reversed.sources.push(sourceOne);
+    bundleResult flipped = new bundleResult();
+    client.buildBundleInto(flipped, reversed, "", store);
+    expect(flipped.javascript == expectedTwo() + "\n" + expectedOne(), 346);
+    printline("client minify/order checks ok");
+}
+
+public void checkCacheInvalidationAndEtag() {
+    fs.createDir("tests/output");
+    string path = "tests/output/client_change.sr";
+    string firstSource = "public void tick() {\n    int n = 1;\n    printline(n);\n}\n";
+    string secondSource = "public void tick() {\n    int n = 2;\n    printline(n);\n}\n";
+    cacheStore store = clientTestStore();
+    clientClearCacheFor(store, "tests_output_client_change.sr");
+
+    clientConfig cfg = new clientConfig();
+    cfg.enabled = true;
+    cfg.minify = false;
+    cfg.sources.push(path);
+
+    fs.writeString(path, firstSource);
+    bundleResult first = new bundleResult();
+    client.buildBundleInto(first, cfg, "", store);
+    string etagFirst = client.bundleEtag(first);
+    expect(etagFirst == (string)hash.fnv1(first.javascript), 350);
+
+    bundleResult repeat = new bundleResult();
+    client.buildBundleInto(repeat, cfg, "", store);
+    expect(repeat.javascript == first.javascript, 351);
+    expect(client.bundleEtag(repeat) == etagFirst, 352);
+
+    fs.writeString(path, secondSource);
+    bundleResult changed = new bundleResult();
+    client.buildBundleInto(changed, cfg, "", store);
+    expect(changed.javascript != first.javascript, 353);
+    expect(client.bundleEtag(changed) != etagFirst, 354);
+    expect(changed.javascript.contains("let n = 2;"), 355);
+
+    // A byte-for-byte rebuild from cold cache is deterministic.
+    clientClearCacheFor(store, "tests_output_client_change.sr");
+    bundleResult rebuilt = new bundleResult();
+    client.buildBundleInto(rebuilt, cfg, "", store);
+    expect(rebuilt.javascript == changed.javascript, 356);
+    expect(client.bundleEtag(rebuilt) == client.bundleEtag(changed), 357);
+    printline("client cache/etag checks ok");
+}
+
+public void checkServingHelpers() {
+    expect(client.bundleContentType() == "application/javascript", 360);
+    bundleResult empty = new bundleResult();
+    expect(client.bundleEtag(empty) == (string)hash.fnv1(""), 361);
+
+    clientConfig disabled = new clientConfig();
+    disabled.enabled = false;
+    disabled.sources.push(sourceOne);
+    bundleResult none = new bundleResult();
+    client.buildBundleInto(none, disabled, "", clientTestStore());
+    expect(none.javascript == "", 362);
+    expect(none.sourcePaths.length == 0, 363);
+    expect(none.rejectedLines == 0, 364);
+    printline("client serving helper checks ok");
+}

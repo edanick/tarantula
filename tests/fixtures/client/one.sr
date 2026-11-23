@@ -1,0 +1,18 @@
+mod export one;
+
+// header comment: skipped, never emitted
+
+public void increment(int amount, string label) {
+    int count = 0;
+    bool active = true;
+    string text = "hello  world";
+    count += 2;
+    count++;
+    printline(label);
+    if (count == 5) {
+        document.getById("counter").text = text;
+    }
+    else {
+        return;
+    }
+}

@@ -1,0 +1,13 @@
+import * from client_checks;
+
+// Client dialect suite. Kept in its own binary (tests15.srp): the bootstrap
+// compiler faults when too many modules are linked into one test executable.
+void main() {
+    client_checks.checkConfigDefaultsAndParse();
+    client_checks.checkExactTranslation();
+    client_checks.checkRejectionCounting();
+    client_checks.checkMinifyAndOrder();
+    client_checks.checkCacheInvalidationAndEtag();
+    client_checks.checkServingHelpers();
+    printline("all client checks passed");
+}

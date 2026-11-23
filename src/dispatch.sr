@@ -15,6 +15,7 @@ import * from metrics;
 import * from ranges;
 import * from encoding;
 import * from response_compression;
+import * from client;
 
 mod export dispatch;
 
@@ -25,6 +26,13 @@ mod export dispatch;
 private siteConfig currentSite = new siteConfig();
 private cacheStore currentCache = new cacheStore();
 private handlerProgram currentHandler = new handlerProgram();
+
+// The client bundle is built ONCE at configure time from the cached, bounded
+// Silver -> JavaScript translation and served from this in-memory result. A
+// bundle is a static asset: no rate limiting and no live file watching. When
+// the client block is disabled or produces no JavaScript this stays empty,
+// which is the "absent" marker used by routeRequest.
+private bundleResult currentBundle = new bundleResult();
 
 // Rate limiting keeps one live, in-memory counter store per server process.
 // It starts empty on every configure/restart and is never persisted. The
@@ -111,6 +119,18 @@ public void configure(string manifestFile) {
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
     currentCache.adopt(loadedCache);
+
+    // Build the client bundle once, in config order, from the FNV-1+size
+    // cached translation. Copy the parsed client policy into a caller-owned
+    // local (never pass a module singleton across a boundary), then copy the
+    // built result back into this module's own holder with a same-module adopt.
+    if (loadedSite.client.enabled && loadedSite.client.sources.length > 0) {
+        clientConfig clientCfg = new clientConfig();
+        clientCfg.adopt(loadedSite.client);
+        bundleResult built = new bundleResult();
+        client.buildBundleInto(built, clientCfg, loadedSite.root, loadedCache);
+        currentBundle.adopt(built);
+    }
 
     // Preload the first logic route so a cold request does not have to lower
     // the source. A site with several logic routes loads the others on demand
@@ -285,6 +305,29 @@ private int answerMetrics(metricConfig cfg, metricSnapshot snap, metricStore sto
     return statusOf(res);
 }
 
+// The client bundle is a static asset answered by the server itself, after
+// the security headers and request id are attached but BEFORE rate limiting.
+// The caller has already copied the site config into a local. The bundle is
+// read from the in-memory result built at startup, so no source file is read
+// per request. ETag support mirrors static assets; a 304 carries no body.
+private int answerBundle(bundleResult bundle, response res) {
+    string etag = client.bundleEtag(bundle);
+    string clientEtag = http_server.requestHeader("If-None-Match");
+    if (clientEtag == etag) {
+        res.status(304);
+        res.header("ETag", etag);
+        res.header("Cache-Control", "public, max-age=0");
+        res.send("");
+        return statusOf(res);
+    }
+    res.status(200);
+    res.header("Content-Type", client.bundleContentType());
+    res.header("ETag", etag);
+    res.header("Cache-Control", "public, max-age=0");
+    res.send(bundle.javascript);
+    return statusOf(res);
+}
+
 // std `response` exposes no status getter and a handler may choose its own
 // status, so the status line in the pure builder is the single source of truth.
 // `render("")` does not write to the socket; the first 12 characters are
@@ -413,6 +456,18 @@ private int routeRequest(request req, response res, string clean, string rawPath
         metrics.snapshotInto(snap, snapshotStore);
         hit.mark();
         return answerMetrics(localMetrics, snap, snapshotStore, res);
+    }
+
+    // Client bundle (SPEC 4.3 / 13 / 15 step 5). Served from the in-memory
+    // result built at configure time, after the security headers and request
+    // id are attached but BEFORE the rate-limit counter store: a bundle is a
+    // static asset and must never consume a client's allowance. The bundle is
+    // "absent" when disabled or when no JavaScript was produced.
+    if (localSite.client.enabled && currentBundle.javascript.length > 0
+        && clean == localSite.client.bundlePath) {
+        bundleResult bundleCopy = new bundleResult();
+        bundleCopy.adopt(currentBundle);
+        return answerBundle(bundleCopy, res);
     }
 
     // Rate limiting is the last preflight before routing. OPTIONS preflights,

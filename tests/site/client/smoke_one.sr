@@ -1,0 +1,10 @@
+mod export smoke_one;
+
+public void boot(int amount) {
+    string greeting = "hello  from silver";
+    count = amount;
+    count++;
+    printline(greeting);
+    document.getById("status").text = greeting;
+    return;
+}

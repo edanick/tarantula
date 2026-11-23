@@ -22,8 +22,9 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §7 / §11 — `ranges` | **One `bytes=` range per request, answered by the server for static files only.** The `ranges` site key defaults to `true`; `site.sr` parses and adopts it. In `dispatch.sendAsset` a matching `If-None-Match` still answers `304` first, then a valid range answers `206` with `Content-Range` and `Accept-Ranges: bytes`, an impossible range answers `416` with `bytes */<total>` and the safe error body, and a malformed or multi-range header is ignored so the full `200` is served. The body is a clamped span of the body string the server holds; the header is capped at 256 characters and every number at 2147483647. No multipart bodies, TLS, handler ranges or client dialect. | `src/ranges.sr` → `parseRangeInto`/`isUnsatisfiable`/`rangeStatus`/`contentRange`/`sliceBody`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `sendAsset` |
 | §11 — `compression` | **Server-owned gzip on static responses, sent through a binary-safe byte path.** The site manifest carries `compression: { enabled, min_bytes, level, types }`; absent means off. `site.sr` parses and adopts it as `siteConfig.compression`; `dispatch.sendAsset` checks `If-None-Match` (304) and `Range` (206/416) **before** compression, so only a `200` static body can be gzipped. The decision needs a configured mime prefix, a body at least `min_bytes`, `Accept-Encoding` with the gzip token (≤512 chars, `gzip;q=0` rejects), and bounded config values (min_bytes ≤1 MiB, level 0..9, ≤32 types). Because a Silver string cannot carry NUL bytes, the gzip `byte[]` is appended to the latin1-encoded rendered header block and written with `net.sendBytesRaw(http_server.currentSocket(), bytes)`; `Content-Length` is rewritten to the compressed length, and `Content-Encoding: gzip` plus `Vary: Accept-Encoding` are added. No deflate variant, no q-value sorting, no compression of errors/partials/handler bodies. | `src/response_compression.sr` → `configureCompressionInto`/`shouldCompress`/`compressedBody`/`encodedLength`/`sendGzipBody`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `sendAsset` |
 
-The rest of §16 stays open and unimplemented. In particular: the client
-dialect, the bytecode tier and TLS are **not** part of this slice, and only the
+| 4.3 / 13 / 15 step 5 - client dialect | **Proposal A - Tarantula owns a bounded Silver -> JavaScript front-end; the separate `transpiler/` project is untouched.** A `client` site block lists at most 32 relative `.sr` sources plus `bundle_path` and `minify`. `src/client.sr` translates an exact line subset (module/import skips, typed functions, literal declarations/assignments, `++`, `+= <integer>`, `return;`, `printline`, `if`/`else`/`}`, and `document.getById("<id>").text = <value>;`); every other line is skipped and counted, never silently miscompiled. Sources are cached by FNV-1 + size, concatenated in config order with one `\n`, minified outside string literals only, and built once at startup. `dispatch` serves the in-memory result at `bundle_path` with `application/javascript`, an FNV-1 `ETag`, `Cache-Control: public, max-age=0`, `If-None-Match`/`304`, the normal headers/request id/logging, and **no rate limiting**. No file watching, no graph/tree shaking, no source maps, no classes, loops, closures or expression evaluator. | `src/client.sr` - `configureClientInto`/`buildBundleInto`/`bundleContentType`/`bundleEtag`; `src/site.sr` - `readInto`/`adopt`; `src/dispatch.sr` - `configure`/`routeRequest`/`answerBundle` |
+The rest of §16 stays open and unimplemented. In particular: the bytecode tier
+and TLS are **not** part of this slice, and only the
 error-handling part of §11 listed in the table above is implemented. The
 `state` keyword is implemented with the
 bounded subset documented in [the state page](<server/06. state.md>): typed
@@ -54,11 +55,17 @@ headers, a request id, a no-store cache policy and one access line each; they
 are deliberately not rate-limited. Metrics are now implemented too: a bounded
 set of in-process counters and timings on a configured path, with the same
 headers and request id, exempt from rate limiting and from their own counters.
-JSON error bodies, quotas, distributed tracing and the client dialect are still
+JSON error bodies, quotas and distributed tracing are still
 out of scope. Single-range partial content is now implemented too: static
 answers may return `206` or `416` with `Content-Range` and `Accept-Ranges`,
 while `304` keeps precedence and unparsable headers are treated as absent.
-Only one range per request is supported — there is no multipart answer.
+Only one range per request is supported - there is no multipart answer.
+The client dialect is now implemented too, as the bounded Silver -> JavaScript
+line subset in the table above: sources are cached by FNV-1 + size, concatenated
+in config order, minified outside string literals and served once at startup as
+one JavaScript file with an `ETag` and `If-None-Match` support. Unsupported
+lines are skipped and counted, never silently miscompiled, and `transpiler/` is
+untouched.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -82,7 +89,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The thirteen test binaries pin their own order; see the comment in
+  sets. The fifteen test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -109,8 +116,8 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, `tests12.srp` holds the metrics checks, and the new `tests13.srp` holds the byte-range checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all thirteen manifests, including the
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, `tests12.srp` holds the metrics checks, `tests13.srp` holds the byte-range checks, `tests14.srp` holds the compression checks and `tests15.srp` holds the client-dialect checks. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all fifteen manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -252,3 +259,17 @@ These are not owner decisions; they are facts a reader needs to know.
   to std sources, while the self-host compiler silently drops the same call
   from its std `fs` module (probed on both). This mirrors the self-host
   compiler's own `objcache.objMakeDir` pattern; no core file was changed.
+- **Client cache reads are guarded by `fs.exists`.** The self-host compiler's
+  `fs.readString` raises an unhandled exception on a **missing** file (the Rust
+  compiler returns `""`), so `client.buildBundleInto` only calls
+  `cache.isFresh` when the record, artifact and `.rejected` sidecar all exist.
+  A missing file is a cold build, never an exception. The sidecar stores the
+  rejected-line count next to the artifact so the count is stable on a cache
+  hit; without it a cached rebuild would report `0` and stop being
+  deterministic.
+- **Every client helper name is prefixed.** `jsScanner.jsAccept`/`jsEmit`/
+  `jsOutput` and the free functions `clientSlice`, `clientSplitLines`,
+  `clientIsLiteral`, `clientCollapseLine`, `clientMinifyInto`,
+  `clientSourcePathValid` and `clientJoin` are unique project-wide, because the
+  self-host compiler treats private names as global (the `maxBodyChars()`
+  collision documented above). No `transpiler/` source was touched.

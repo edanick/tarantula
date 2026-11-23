@@ -5,6 +5,7 @@ import * from ratelimit;
 import * from tracing;
 import * from metrics;
 import * from response_compression;
+import * from client;
 
 mod export site;
 
@@ -141,6 +142,12 @@ class siteConfig {
     // gzip codec and the binary-safe wire path live in response_compression.
     public compressionConfig compression;
 
+    // Client dialect (SPEC 4.3, 13, 15 step 5). Parsed once here from the
+    // `client` object; the bounded Silver -> JavaScript translation, bundling
+    // and caching live in src/client.sr. dispatch builds the bundle at startup
+    // and serves the cached in-memory result; there is no live file watching.
+    public clientConfig client;
+
     construct {
         this.file = "";
         this.root = "";
@@ -167,6 +174,7 @@ class siteConfig {
         this.health = new healthConfig();
         this.metrics = new metricConfig();
         this.compression = new compressionConfig();
+        this.client = new clientConfig();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -199,6 +207,7 @@ class siteConfig {
         this.health.adopt(other.health);
         this.metrics.adopt(other.metrics);
         this.compression.adopt(other.compression);
+        this.client.adopt(other.client);
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -354,6 +363,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     health.configureHealthInto(cfg.health, doc.field("health"));
     metrics.configureMetricsInto(cfg.metrics, doc.field("metrics"));
     response_compression.configureCompressionInto(cfg.compression, doc.field("compression"));
+    client.configureClientInto(cfg.client, doc.field("client"));
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);

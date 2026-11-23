@@ -1,0 +1,10 @@
+mod export two;
+import * from one;
+
+public void reset(string message, bool flag) {
+    string title = "a  b";
+    title = message;
+    printline(title);
+    document.getById("title").text = title;
+    return;
+}
