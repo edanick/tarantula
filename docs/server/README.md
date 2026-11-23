@@ -1,6 +1,6 @@
 # Server dialect — the folder
 
-**Status:** PROPOSED — the server dialect does not exist yet. Nothing in `tarantula/` is implemented: the project is a specification (`tarantula/SPEC.md`) and this folder is its dialect reference.
+**Status:** PARTIALLY IMPLEMENTED — site config, static files, EML pages, routing, the artifact cache, sessions/CSRF, per-session `state` and a **bounded** server-dialect handler interpreter run today (`src/handler.sr`). Handler *invocation* is therefore no longer a 501: a matched `logic` route is lowered, cached and interpreted. The rest of `tarantula/SPEC.md` §11 remains PROPOSED. This folder is still the dialect reference; every EXISTING/PROPOSED label below is exact.
 
 The Silver **underneath** the dialect is real and is documented in the [core folder](<../core/README.md>) — a dialect is an additive layer over exactly that language, so these pages never re-document core Silver, they link to it. Every API item below carries one of three labels: **EXISTING** (real today, with the file and the exact member it was verified in), **PROPOSED** (introduced by the Tarantula specification, not implemented), **OPEN** (a spelling or shape the owner still has to approve — `tarantula/SPEC.md` §16). A label is never a guess: an EXISTING row names the source file and the member, and every EXISTING row was read out of this repository while these pages were written.
 
@@ -108,6 +108,7 @@ The table other agents rely on. Every row was verified against this repository w
 | A site file that is not valid Silver | It is **not** a Silver module — it is a data format read by `tarantula/src/site.sr` | A Silver compiler rejects a non-empty object literal |
 | A route `type` of `"*"` | Matches **any** method | The owner's spelling for "any" |
 | A path that matches but a method that does not | **405**, with an `Allow` header — not a 404 | The client must be able to tell the two apart |
+| A route with a `logic` file | Lowered by `src/dialect.sr`, cached by `src/handler.sr` and interpreted with a bounded statement subset | The full dialect (expressions, `try`/`catch`, form/JSON accessors) is PROPOSED; unsupported lines are skipped and counted |
 | A route with a parameter segment | The captured segments land in `request.params` | The dialect's parameter map is PROPOSED |
 | `json.parse` on a malformed body | **Silent** — the parser's `expect()` advances only on a match and does nothing otherwise, so a malformed body parses into a partial value (`silverc/std/json.sr` → `class JsonParser` → `expect`) | The dialect has to add a validating parse that raises `JsonException` |
 | `JsonException` | The class **exists** (`silverc/std/exception.sr` → `class JsonException`) but the JSON module **never raises it** | The catch is written against the accessor the dialect will have — see [16. json bodies](<16. json bodies.md>) |

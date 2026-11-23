@@ -14,3 +14,8 @@ cache/
 # Generated / scratch
 *.bak
 *.tmp
+
+# Handler test fixtures, written at runtime by tests5.srp
+tests/output/handler_*.sr
+tests/output/handler_*.lowered
+tests/output/handler_*.record

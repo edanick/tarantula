@@ -4,6 +4,7 @@ import * from cache;
 import * from router;
 import * from assets;
 import * from session;
+import * from handler;
 
 mod export dispatch;
 
@@ -13,6 +14,7 @@ mod export dispatch;
 
 private siteConfig currentSite = new siteConfig();
 private cacheStore currentCache = new cacheStore();
+private handlerProgram currentHandler = new handlerProgram();
 
 public int configuredPort() {
     return currentSite.port;
@@ -29,6 +31,23 @@ public void configure(string manifestFile) {
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
     currentCache.adopt(loadedCache);
+
+    // Preload the first logic route so a cold request does not have to lower
+    // the source. A site with several logic routes loads the others on demand
+    // in `handle` (the handler program is caller-owned and adopted here).
+    // Read the local, not the module global: indexing an array field of a
+    // module-global instance faults on the self-host compiler (the same reason
+    // `handle` copies the globals into locals before using them).
+    string firstLogic = "";
+    for (int i = 0; i < loadedSite.routes.length; i++) {
+        if (loadedSite.routes[i].logic.length > 0) {
+            firstLogic = loadedSite.routes[i].logic;
+            break;
+        }
+    }
+    handlerProgram prepared = new handlerProgram();
+    handler.loadInto(prepared, loadedSite.root, loadedCache.serverDir, firstLogic);
+    currentHandler.adopt(prepared);
 }
 
 private void sendAsset(response res, fileResult asset) {
@@ -78,13 +97,28 @@ public void handle(request req, response res) {
             res.send("Not Found");
             return;
         }
-        // Handler logic is the server dialect's compiled tier (SPEC §15 step 2
-        // and step 3). The dialect front-end and bytecode interpreter are not
-        // part of this first slice; the route is matched and reported honestly
-        // rather than silently serving a file that was not configured.
-        res.status(501);
-        res.header("Content-Type", "text/plain");
-        res.send("Handler logic is not available in this build");
+        // A matched logic route is executed by Tarantula's bounded server-
+        // dialect interpreter (`src/handler.sr`): the source is lowered,
+        // cached and interpreted against this response. A non-public route
+        // with no `logic` key has nothing to execute and is reported honestly.
+        if (routeFound.target.logic.length == 0) {
+            res.status(501);
+            res.header("Content-Type", "text/plain");
+            res.send("Handler logic is not configured for this route");
+            return;
+        }
+        string wantedPath = handler.sourcePath(localSite.root, routeFound.target.logic);
+        handlerProgram localHandler = new handlerProgram();
+        localHandler.adopt(currentHandler);
+        if (localHandler.path != wantedPath) {
+            handler.loadInto(localHandler, localSite.root, localCache.serverDir,
+                routeFound.target.logic);
+        }
+        handler.executeInto(localHandler, res, method, clean);
+        if (!localHandler.responded) {
+            // Flush the headers even when the handler only set a status.
+            res.send("");
+        }
         return;
     }
 

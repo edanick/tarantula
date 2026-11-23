@@ -1,0 +1,244 @@
+import * from fs;
+import * from cache;
+import * from http_server;
+import * from session;
+import * from handler;
+
+// Handler loading, lowering, cache invalidation and bounded interpretation.
+// A new binary (tests5.srp) keeps the module set small: the bootstrap compiler
+// faults at startup when every concern is linked into one executable.
+
+// The cache lives in an existing directory: the self-host compiler's
+// fs.createDir is a silent no-op on this toolchain (the Rust compiler's is
+// not), so a new subdirectory cannot be relied on in a portable test.
+private string sourceDir = "tests/output";
+private string cacheDir = "tests/output";
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private void prepare() {
+    fs.createDir("tests/output");
+}
+
+private void clearCache(string logicPath) {
+    cacheStore store = new cacheStore();
+    string key = handler.cacheKey(logicPath);
+    string artifact = store.artifactPath(cacheDir, key);
+    string record = store.recordPath(cacheDir, key);
+    if (fs.exists(artifact)) { fs.delete(artifact); }
+    if (fs.exists(record)) { fs.delete(record); }
+}
+
+private string counterSource() {
+    return "mod export sample;\n"
+        + "\n"
+        + "public void handle() {\n"
+        + "    state int visits = 1;\n"
+        + "    visits++;\n"
+        + "    response.setStatus(202);\n"
+        + "    response.header(\"X-Probe\", \"yes\");\n"
+        + "    response.send(visits);\n"
+        + "    return;\n"
+        + "}\n";
+}
+
+public void checkLoadingAndCache() {
+    prepare();
+    string src = counterSource();
+    string full = sourceDir + "/handler_sample.sr";
+    fs.writeString(full, src);
+    clearCache("handler_sample.sr");
+
+    handlerProgram first = new handlerProgram();
+    handler.loadInto(first, sourceDir, cacheDir, "handler_sample.sr");
+    expect(first.rebuilt, 200);
+    expect(!first.cacheHit, 201);
+    expect(first.etag.length > 0, 202);
+    expect(first.path == full, 203);
+    expect(first.source.contains("int visits = state.stateInt(\"visits\", 1);"), 204);
+    expect(first.source.contains("state.setStateInt(\"visits\", visits);"), 205);
+    expect(first.source.contains("    visits++;\n    response.setStatus(202);\n"), 206);
+    expect(first.source.contains("    response.send(visits);\n    state.setStateInt"), 206);
+
+    cacheStore store = new cacheStore();
+    string artifact = store.artifactPath(cacheDir, handler.cacheKey("handler_sample.sr"));
+    string record = store.recordPath(cacheDir, handler.cacheKey("handler_sample.sr"));
+    expect(fs.exists(artifact), 207);
+    expect(fs.exists(record), 208);
+    expect(fs.readString(artifact) == first.source, 209);
+
+    // Unchanged source: reuse the cached lowered text, no rebuild.
+    handlerProgram second = new handlerProgram();
+    handler.loadInto(second, sourceDir, cacheDir, "handler_sample.sr");
+    expect(second.cacheHit, 210);
+    expect(!second.rebuilt, 211);
+    expect(second.source == first.source, 212);
+    expect(second.etag == first.etag, 213);
+
+    // Changed bytes: the FNV-1 + size record invalidates the artifact.
+    fs.writeString(full, src + "\n// changed\n");
+    handlerProgram third = new handlerProgram();
+    handler.loadInto(third, sourceDir, cacheDir, "handler_sample.sr");
+    expect(third.rebuilt, 214);
+    expect(!third.cacheHit, 215);
+    expect(third.etag != second.etag, 216);
+    expect(third.source.contains("// changed"), 217);
+
+    // Restore so the execution checks use the original cached program.
+    fs.writeString(full, src);
+    handlerProgram restored = new handlerProgram();
+    handler.loadInto(restored, sourceDir, cacheDir, "handler_sample.sr");
+    expect(restored.rebuilt, 218);
+    expect(restored.etag == first.etag, 219);
+    printline("handler load/cache checks ok");
+}
+
+public void checkResponseCalls() {
+    prepare();
+    string src = counterSource();
+    fs.writeString(sourceDir + "/handler_sample.sr", src);
+    handlerProgram program = new handlerProgram();
+    handler.loadInto(program, sourceDir, cacheDir, "handler_sample.sr");
+
+    session.clearAll();
+    response res = new response(-1);
+    session.beginWithCookie(res, "");
+    handler.executeInto(program, res, "GET", "/register");
+    expect(program.lastStatus == 202, 220);
+    expect(program.lastHeader == "X-Probe", 221);
+    expect(program.lastHeaderValue == "yes", 222);
+    expect(program.lastBody == "2", 223);
+    expect(program.unsupported == 0, 224);
+    expect(program.responded, 225);
+
+    string rendered = res.render(program.lastBody);
+    expect(rendered.contains("202"), 226);
+    expect(rendered.contains("X-probe: yes"), 227);
+    expect(rendered.contains("Content-Length: 1"), 228);
+    expect(rendered.contains("\r\n\r\n2"), 229);
+    expect(handler.unsupportedCount() == 0, 230);
+    printline("handler response call checks ok");
+}
+
+public void checkBranching() {
+    prepare();
+    string src = "public void handle() {\n"
+        + "    if (request.method == \"GET\") {\n"
+        + "        if (request.method == \"GET\") {\n"
+        + "            response.send(\"GETBRANCH\");\n"
+        + "        }\n"
+        + "    } else {\n"
+        + "        response.send(\"POSTBRANCH\");\n"
+        + "    }\n"
+        + "}\n";
+    fs.writeString(sourceDir + "/handler_branch.sr", src);
+    clearCache("handler_branch.sr");
+    handlerProgram program = new handlerProgram();
+    handler.loadInto(program, sourceDir, cacheDir, "handler_branch.sr");
+
+    session.clearAll();
+    response res = new response(-1);
+    session.beginWithCookie(res, "");
+    handler.executeInto(program, res, "GET", "/register");
+    expect(program.lastBody == "GETBRANCH", 240);
+    handler.executeInto(program, res, "POST", "/register");
+    expect(program.lastBody == "POSTBRANCH", 241);
+    handler.executeInto(program, res, "GET", "/register");
+    expect(program.lastBody == "GETBRANCH", 242);
+
+    // request.method is also readable as a value.
+    string echoSrc = "public void handle() {\n"
+        + "    response.send(request.method);\n"
+        + "}\n";
+    fs.writeString(sourceDir + "/handler_echo.sr", echoSrc);
+    clearCache("handler_echo.sr");
+    handlerProgram echo = new handlerProgram();
+    handler.loadInto(echo, sourceDir, cacheDir, "handler_echo.sr");
+    handler.executeInto(echo, res, "DELETE", "/register");
+    expect(echo.lastBody == "DELETE", 243);
+
+    // response.json keeps its spelling and routes the literal to send.
+    string jsonSrc = "public void handle() {\n"
+        + "    response.json(\"{\\\"ok\\\":true}\");\n"
+        + "}\n";
+    fs.writeString(sourceDir + "/handler_json.sr", jsonSrc);
+    clearCache("handler_json.sr");
+    handlerProgram json = new handlerProgram();
+    handler.loadInto(json, sourceDir, cacheDir, "handler_json.sr");
+    handler.executeInto(json, res, "GET", "/register");
+    expect(json.lastBody == "{\"ok\":true}", 244);
+    printline("handler branch checks ok");
+}
+
+public void checkReturnAndUnsupported() {
+    prepare();
+    string returnSrc = "public void handle() {\n"
+        + "    response.send(\"BEFORE\");\n"
+        + "    return;\n"
+        + "    response.send(\"AFTER\");\n"
+        + "}\n";
+    fs.writeString(sourceDir + "/handler_return.sr", returnSrc);
+    clearCache("handler_return.sr");
+    handlerProgram stopped = new handlerProgram();
+    handler.loadInto(stopped, sourceDir, cacheDir, "handler_return.sr");
+    session.clearAll();
+    response res = new response(-1);
+    session.beginWithCookie(res, "");
+    handler.executeInto(stopped, res, "GET", "/register");
+    expect(stopped.lastBody == "BEFORE", 250);
+    expect(stopped.unsupported == 0, 251);
+
+    string unknownSrc = "public void handle() {\n"
+        + "    log.error(\"x\");\n"
+        + "    state float64 ratio = 1.0;\n"
+        + "    response.send(\"DONE\");\n"
+        + "}\n";
+    fs.writeString(sourceDir + "/handler_unknown.sr", unknownSrc);
+    clearCache("handler_unknown.sr");
+    handlerProgram unknown = new handlerProgram();
+    handler.loadInto(unknown, sourceDir, cacheDir, "handler_unknown.sr");
+    handler.executeInto(unknown, res, "GET", "/register");
+    expect(unknown.lastBody == "DONE", 252);
+    expect(unknown.unsupported == 2, 253);
+    expect(handler.unsupportedCount() == 2, 254);
+    printline("handler return/unsupported checks ok");
+}
+
+public void checkStatePersistence() {
+    prepare();
+    handlerProgram program = new handlerProgram();
+    handler.loadInto(program, sourceDir, cacheDir, "handler_sample.sr");
+
+    session.clearAll();
+    response res = new response(-1);
+    session.beginWithCookie(res, "");
+    string firstId = session.currentId();
+    handler.executeInto(program, res, "GET", "/register");
+    int first = (int)program.lastBody;
+    expect(first == 2, 260);
+
+    // Same session: the lowered write-back persisted the increment.
+    handler.executeInto(program, res, "GET", "/register");
+    int second = (int)program.lastBody;
+    expect(second == first + 1, 261);
+
+    // A different browser gets its own slot and starts at the initializer.
+    session.beginWithCookie(res, "");
+    expect(session.currentId() != firstId, 262);
+    handler.executeInto(program, res, "GET", "/register");
+    int other = (int)program.lastBody;
+    expect(other == 2, 263);
+    session.clearAll();
+    printline("handler state persistence checks ok");
+}
+
+void main() {
+    checkLoadingAndCache();
+    checkResponseCalls();
+    checkBranching();
+    checkReturnAndUnsupported();
+    checkStatePersistence();
+    printline("all handler checks passed");
+}

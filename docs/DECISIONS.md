@@ -10,15 +10,19 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §16.4 — route `type` | **Packed string plus list alias.** `"POST|GET|DELETE"` and `"*"` work as written; `["POST","GET"]` resolves to the same method set. | `src/site.sr` → `routeConfig.fromNode` |
 | §8 / §16.1 — `state` spelling | **A — `state int x = 1;`**, as written in the notes. The alternatives B–E are rejected. | `src/state.sr` (runtime) and `src/dialect.sr` (lowering) |
 | §16.2 — where the dialect front-end lives | **A — Tarantula owns the front-end.** It lowers dialect source to ordinary Silver; none of the core compilers change. | `src/dialect.sr` → `lowerStateInto` |
+| §15 / §8 — handler invocation | **A bounded interpreter owned by Tarantula.** A matched `logic` route is lowered by `dialect.lowerStateInto`, cached under `<exe dir>/cache/<domain>/server/` with FNV-1 + size invalidation, and interpreted with a documented statement subset. No bytecode format, no full Silver compiler, no core-compiler change. | `src/handler.sr` → `loadInto`/`executeInto`; `src/dispatch.sr` → `handle` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier, TLS, and the rest of the features in §11 are
 **not** part of this slice. The `state` keyword is implemented with the
 bounded subset documented in [the state page](<server/06. state.md>): typed
 `int`/`string`/`bool` slots, one per session, with literal initializers and
-write-backs at return points. Handler *invocation* and bytecode interpretation
-are still unimplemented — the lowered Silver is produced, not yet executed by
-the server.
+write-backs at return points. Handler **invocation is now implemented** as a
+bounded interpreter (`src/handler.sr`): the lowered source is cached and
+interpreted per request, so a matched `logic` route answers with the handler's
+response instead of `501`. A full expression evaluator, exception handling in
+handlers, and a bytecode tier remain deliberately unimplemented; the exact
+executed subset is listed in [a handler file](<server/01. a handler file.md>).
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -66,8 +70,25 @@ These are not owner decisions; they are facts a reader needs to know.
   the function's final `}`. Indentation for those lines is taken from the
   first declaration. Unsupported `state` lines are copied through unchanged.
 - **Test binaries are one per concern.** `tests4.srp` holds the state runtime
-  and lowering checks so that the module set stays small; the first three
-  manifests are unchanged. The Rust bootstrap compiler currently cannot
-  resolve project modules from a `tests/` entry (it fails on all four
-  manifests, including the pre-existing three), so this suite is compiled and
-  run with the self-hosted compiler only. The server itself builds with both.
+  and lowering checks and `tests5.srp` holds the handler load/cache/interpret
+  checks, so that the module set stays small; the first three manifests are
+  unchanged. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all five manifests, including the
+  pre-existing three), so these suites are compiled and run with the
+  self-hosted compiler only. The server itself builds with both.
+- **Module globals are read-only.** A primitive counter cannot be assigned to
+  a global; `src/handler.sr` keeps its unsupported-line counter in a global
+  *instance* and mutates it through a method (the `session.sr`/`http_server.sr`
+  pattern). Indexing an array field of a module global also faults on the
+  self-host compiler: `dispatch.configure` reads the route list from its
+  local `loadedSite`, never from `currentSite`.
+- **`from` is a reserved identifier.** Naming a method-local variable `from`
+  compiles on the self-host compiler but the Rust compiler rejects it; use a
+  plain name such as `sourceIndex`.
+- **`fs.createDir` is a silent no-op on the self-host compiler.** The
+  Rust-compiled binary creates directories normally. `src/handler.sr` walks
+  the cache path one segment at a time (`ensureDir`) so the Rust build can
+  persist `<exe dir>/cache/<domain>/server/`; on the self-host build the writes
+  silently fail but lowering and interpretation still work, so the server
+  answers correctly. The portable handler tests place their cache in the
+  existing `tests/output/` directory.

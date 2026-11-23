@@ -1,0 +1,12 @@
+mod export register;
+
+// Demo server-dialect handler, interpreted by tarantula/src/handler.sr.
+// `state` is a dialect keyword, so this file is never compiled by silverc;
+// Tarantula lowers it with src/dialect.sr and caches the lowered source.
+public void handle() {
+    state int visits = 1;
+    visits++;
+    response.setStatus(200);
+    response.header("X-Handler", "register");
+    response.send(visits);
+}

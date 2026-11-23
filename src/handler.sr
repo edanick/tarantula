@@ -1,0 +1,744 @@
+import * from fs;
+import * from hash;
+import * from cache;
+import * from dialect;
+import * from state;
+import * from http_server;
+
+mod export handler;
+
+// Server-dialect handler invocation — the bounded "second interpreter".
+//
+// A matched route with a `logic: "x.sr"` file is not compiled by the core
+// compilers (the file uses dialect markers such as `state` and bare
+// `request`/`response`). This module reads that source, lowers its `state`
+// declarations with `dialect.lowerStateInto`, caches the lowered text next to
+// the executable with the same FNV-1 + size record the EML pages use, and then
+// interprets a deliberately small, documented subset of the lowered lines at
+// request time.
+//
+// This is NOT a Silver compiler and NOT a bytecode tier. No new instruction
+// format is invented and no core compiler is changed. Anything outside the
+// supported subset is skipped, counted in `handlerProgram.unsupported`, and
+// never executed. Bounds: 2000 source lines, 1000 interpreted lines, 64
+// locals, 64 open blocks.
+
+class handlerProgram {
+    public string source;
+    public string path;
+    public string etag;
+    public int unsupported;
+    public bool cacheHit;
+    public bool rebuilt;
+    public bool responded;
+    public int lastStatus;
+    public string lastHeader;
+    public string lastHeaderValue;
+    public string lastBody;
+
+    construct {
+        this.source = "";
+        this.path = "";
+        this.etag = "";
+        this.unsupported = 0;
+        this.cacheHit = false;
+        this.rebuilt = false;
+        this.responded = false;
+        this.lastStatus = 200;
+        this.lastHeader = "";
+        this.lastHeaderValue = "";
+        this.lastBody = "";
+    }
+
+    // Same-module copy: callers fill a local and adopt into a module global.
+    public void adopt(handlerProgram other) {
+        this.source = other.source;
+        this.path = other.path;
+        this.etag = other.etag;
+        this.unsupported = other.unsupported;
+        this.cacheHit = other.cacheHit;
+        this.rebuilt = other.rebuilt;
+        this.responded = other.responded;
+        this.lastStatus = other.lastStatus;
+        this.lastHeader = other.lastHeader;
+        this.lastHeaderValue = other.lastHeaderValue;
+        this.lastBody = other.lastBody;
+    }
+}
+
+// A single token value. kind: -1 invalid, 0 int, 1 string, 2 bool,
+// 3 identifier (a local name, `request.method` or `request.path`).
+class handlerScanner {
+    private string text;
+    private int pos;
+    private int len;
+
+    public int valueKind;
+    public int valueInt;
+    public string valueString;
+    public bool valueBool;
+    public string literalValue;
+
+    construct(string line) {
+        this.text = line;
+        this.pos = 0;
+        this.len = line.length;
+        this.valueKind = -1;
+        this.valueInt = 0;
+        this.valueString = "";
+        this.valueBool = false;
+        this.literalValue = "";
+    }
+
+    public int position() { return this.pos; }
+    public void setPosition(int p) { this.pos = p; }
+    public bool atEnd() { return this.pos >= this.len; }
+
+    public char peek() {
+        if (this.pos >= this.len) { return ' '; }
+        return this.text[this.pos];
+    }
+
+    public char peekAt(int offset) {
+        int at = this.pos + offset;
+        if (at < 0 || at >= this.len) { return ' '; }
+        return this.text[at];
+    }
+
+    public void skipSpaces() {
+        while (this.pos < this.len) {
+            char c = this.text[this.pos];
+            if (c == ' ' || c == '\t' || c == '\r') { this.pos++; } else { break; }
+        }
+    }
+
+    public bool take(char wanted) {
+        this.skipSpaces();
+        if (this.pos < this.len && this.text[this.pos] == wanted) {
+            this.pos++;
+            return true;
+        }
+        return false;
+    }
+
+    public bool takePair(char first, char second) {
+        this.skipSpaces();
+        if (this.pos + 1 < this.len && this.text[this.pos] == first
+                && this.text[this.pos + 1] == second) {
+            this.pos += 2;
+            return true;
+        }
+        return false;
+    }
+
+    private bool isWordChar(char c) {
+        if (c == '_') { return true; }
+        if (c >= 'a' && c <= 'z') { return true; }
+        if (c >= 'A' && c <= 'Z') { return true; }
+        if (c >= '0' && c <= '9') { return true; }
+        return false;
+    }
+
+    public string readWord() {
+        this.skipSpaces();
+        int start = this.pos;
+        while (this.pos < this.len && this.isWordChar(this.text[this.pos])) { this.pos++; }
+        return this.sliceSpan(start, this.pos);
+    }
+
+    private string sliceSpan(int start, int endExclusive) {
+        string tail = this.text.substr(start);
+        return tail.substr(0, endExclusive - start);
+    }
+
+    // Quoted string literal with escape decoding (the eml_markup scanning
+    // pattern). `\"` and `\\` are handled, as are \n, \t and \r.
+    public bool readLiteralString() {
+        this.skipSpaces();
+        if (this.pos >= this.len || this.text[this.pos] != '"') { return false; }
+        this.pos++;
+        string[] parts = [];
+        while (this.pos < this.len) {
+            char c = this.text[this.pos];
+            this.pos++;
+            if (c == '"') {
+                this.literalValue = parts.join("");
+                return true;
+            }
+            if (c == '\\' && this.pos < this.len) {
+                char n = this.text[this.pos];
+                this.pos++;
+                if (n == 'n') { parts.push("\n"); }
+                else if (n == 't') { parts.push("\t"); }
+                else if (n == 'r') { parts.push("\r"); }
+                else { parts.push((string)n); }
+            } else {
+                parts.push((string)c);
+            }
+        }
+        return false;
+    }
+
+    // Literal or identifier. Chained `request.method` / `request.path`
+    // identifiers are kept as one name so a send can read them.
+    public bool readValue() {
+        this.valueKind = -1;
+        this.valueInt = 0;
+        this.valueString = "";
+        this.valueBool = false;
+        this.skipSpaces();
+        if (this.pos >= this.len) { return false; }
+        char c = this.text[this.pos];
+        if (c == '"') {
+            if (!this.readLiteralString()) { return false; }
+            this.valueKind = 1;
+            this.valueString = this.literalValue;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            int start = this.pos;
+            if (c == '-') { this.pos++; }
+            while (this.pos < this.len) {
+                char d = this.text[this.pos];
+                if (d < '0' || d > '9') { break; }
+                this.pos++;
+            }
+            string number = this.sliceSpan(start, this.pos);
+            this.valueKind = 0;
+            this.valueInt = (int)number;
+            return true;
+        }
+        string word = this.readWord();
+        if (word == "true" || word == "false") {
+            this.valueKind = 2;
+            this.valueBool = (word == "true");
+            return true;
+        }
+        if (word.length == 0) { return false; }
+        if (word == "request" && this.peek() == '.') {
+            this.pos++;
+            string member = this.readWord();
+            word = "request." + member;
+        }
+        this.valueKind = 3;
+        this.valueString = word;
+        return true;
+    }
+}
+
+// All mutable interpreter state lives in this caller-owned class. It never
+// crosses a module boundary; only the `response` passed to `executeInto`
+// (already proven safe cross-module by session.sr) is held as a field.
+class handlerRuntime {
+    public response res;
+    public string verb;
+    public string currentPath;
+    public string[] names;
+    public int[] kinds;
+    public int[] ints;
+    public string[] strs;
+    public bool[] bools;
+    public bool[] frameActive;
+    public bool[] frameTaken;
+    public bool[] frameConditional;
+    public bool haveLastTaken;
+    public bool lastTaken;
+    public bool stopped;
+    public int unsupported;
+    public bool responded;
+    public int lastStatus;
+    public string lastHeader;
+    public string lastHeaderValue;
+    public string lastBody;
+
+    construct(response target, string methodName, string path) {
+        this.res = target;
+        this.verb = methodName;
+        this.currentPath = path;
+        this.names = [];
+        this.kinds = [];
+        this.ints = [];
+        this.strs = [];
+        this.bools = [];
+        this.frameActive = [];
+        this.frameTaken = [];
+        this.frameConditional = [];
+        this.haveLastTaken = false;
+        this.lastTaken = false;
+        this.stopped = false;
+        this.unsupported = 0;
+        this.responded = false;
+        this.lastStatus = 200;
+        this.lastHeader = "";
+        this.lastHeaderValue = "";
+        this.lastBody = "";
+    }
+
+    public bool active() {
+        int n = this.frameActive.length;
+        if (n == 0) { return true; }
+        return this.frameActive[n - 1];
+    }
+
+    public void pushFrame(bool isActive, bool conditional, bool taken) {
+        if (this.frameActive.length >= 64) { return; }
+        this.frameActive.push(isActive);
+        this.frameConditional.push(conditional);
+        this.frameTaken.push(taken);
+    }
+
+    public void popFrame() {
+        int n = this.frameActive.length;
+        if (n == 0) { return; }
+        if (this.frameConditional[n - 1]) {
+            this.lastTaken = this.frameTaken[n - 1];
+            this.haveLastTaken = true;
+        }
+        this.frameActive.pop();
+        this.frameConditional.pop();
+        this.frameTaken.pop();
+    }
+
+    public int findLocal(string name) {
+        for (int i = 0; i < this.names.length; i++) {
+            if (this.names[i] == name) { return i; }
+        }
+        return -1;
+    }
+
+    public void setValue(int index, int kind, int intPart, string stringPart, bool boolPart) {
+        if (index < 0) { return; }
+        this.kinds[index] = kind;
+        this.ints[index] = intPart;
+        this.strs[index] = stringPart;
+        this.bools[index] = boolPart;
+    }
+
+    public void bindLocal(string name, int kind, int intPart, string stringPart, bool boolPart) {
+        int at = this.findLocal(name);
+        if (at >= 0) {
+            this.setValue(at, kind, intPart, stringPart, boolPart);
+            return;
+        }
+        if (this.names.length >= 64) { return; }
+        this.names.push(name);
+        this.kinds.push(kind);
+        this.ints.push(intPart);
+        this.strs.push(stringPart);
+        this.bools.push(boolPart);
+    }
+
+    public void copyLocal(int fromIndex, int toIndex) {
+        if (fromIndex < 0 || toIndex < 0) { return; }
+        this.setValue(toIndex, this.kinds[fromIndex], this.ints[fromIndex],
+            this.strs[fromIndex], this.bools[fromIndex]);
+    }
+
+    public string valueText(handlerScanner scanner) {
+        if (scanner.valueKind == 1) { return scanner.valueString; }
+        if (scanner.valueKind == 0) { return (string)scanner.valueInt; }
+        if (scanner.valueKind == 2) {
+            if (scanner.valueBool) { return "true"; }
+            return "false";
+        }
+        if (scanner.valueKind == 3) {
+            int at = this.findLocal(scanner.valueString);
+            if (at >= 0) {
+                if (this.kinds[at] == 0) { return (string)this.ints[at]; }
+                if (this.kinds[at] == 1) { return this.strs[at]; }
+                if (this.bools[at]) { return "true"; }
+                return "false";
+            }
+            if (scanner.valueString == "request.method") { return this.verb; }
+            if (scanner.valueString == "request.path") { return this.currentPath; }
+        }
+        return "";
+    }
+
+    public int valueInt(handlerScanner scanner) {
+        if (scanner.valueKind == 0) { return scanner.valueInt; }
+        if (scanner.valueKind == 3) {
+            int at = this.findLocal(scanner.valueString);
+            if (at >= 0 && this.kinds[at] == 0) { return this.ints[at]; }
+        }
+        string text = this.valueText(scanner);
+        if (text.length == 0) { return 0; }
+        return (int)text;
+    }
+
+    public bool valueBool(handlerScanner scanner) {
+        if (scanner.valueKind == 2) { return scanner.valueBool; }
+        if (scanner.valueKind == 3) {
+            int at = this.findLocal(scanner.valueString);
+            if (at >= 0 && this.kinds[at] == 2) { return this.bools[at]; }
+        }
+        return this.valueText(scanner) == "true";
+    }
+}
+
+private string prefixOf(string text, int count) {
+    if (count <= 0) { return ""; }
+    if (count > text.length) { return text; }
+    return text.substr(0).substr(0, count);
+}
+
+private bool begins(string text, string part) {
+    if (part.length > text.length) { return false; }
+    return prefixOf(text, part.length) == part;
+}
+
+private string[] splitLines(string text) {
+    string[] lines = [];
+    int start = 0;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '\n') {
+            lines.push(text.substr(start).substr(0, i - start));
+            start = i + 1;
+            if (lines.length >= 2000) { return lines; }
+        }
+    }
+    lines.push(text.substr(start));
+    return lines;
+}
+
+private int braceCount(string line, char wanted) {
+    int count = 0;
+    bool quoted = false;
+    for (int i = 0; i < line.length; i++) {
+        char c = line[i];
+        if (c == '"') {
+            if (quoted && i > 0 && line[i - 1] == '\\') { continue; }
+            quoted = !quoted;
+            continue;
+        }
+        if (quoted) { continue; }
+        if (c == wanted) { count++; }
+    }
+    return count;
+}
+
+private void markUnsupported(handlerRuntime rt) {
+    if (rt.active()) { rt.unsupported++; }
+}
+
+private void executeConditional(handlerRuntime rt, handlerScanner scanner) {
+    if (!scanner.take('(')) { markUnsupported(rt); return; }
+    if (scanner.readWord() != "request") { markUnsupported(rt); return; }
+    if (!scanner.take('.')) { markUnsupported(rt); return; }
+    if (scanner.readWord() != "method") { markUnsupported(rt); return; }
+    if (!scanner.takePair('=', '=')) { markUnsupported(rt); return; }
+    if (!scanner.readLiteralString()) { markUnsupported(rt); return; }
+    string wanted = scanner.literalValue;
+    if (!scanner.take(')') || !scanner.take('{')) { markUnsupported(rt); return; }
+    bool chosen = (rt.verb == wanted);
+    rt.pushFrame(rt.active() && chosen, true, chosen);
+}
+
+private void executeElse(handlerRuntime rt, bool closedBlock) {
+    if (closedBlock) { rt.popFrame(); }
+    if (!rt.haveLastTaken) { markUnsupported(rt); return; }
+    bool chosen = rt.lastTaken;
+    rt.haveLastTaken = false;
+    rt.pushFrame(rt.active() && !chosen, true, chosen);
+}
+
+private void executeStateCall(handlerRuntime rt, handlerScanner scanner) {
+    // Cursor sits just after the `state` word; the lowered form is
+    // `state.setState<Type>("key", local);`.
+    if (!scanner.take('.')) { markUnsupported(rt); return; }
+    string member = scanner.readWord();
+    if (!begins(member, "setState")) { markUnsupported(rt); return; }
+    if (!scanner.take('(')) { markUnsupported(rt); return; }
+    if (!scanner.readLiteralString()) { markUnsupported(rt); return; }
+    string key = scanner.literalValue;
+    if (!scanner.take(',')) { markUnsupported(rt); return; }
+    if (!scanner.readValue()) { markUnsupported(rt); return; }
+    if (!scanner.take(')')) { markUnsupported(rt); return; }
+    if (member == "setStateInt") {
+        state.setStateInt(key, rt.valueInt(scanner));
+    } else if (member == "setStateString") {
+        state.setStateString(key, rt.valueText(scanner));
+    } else if (member == "setStateBool") {
+        state.setStateBool(key, rt.valueBool(scanner));
+    } else {
+        markUnsupported(rt);
+    }
+}
+
+private void executeDeclaration(handlerRuntime rt, handlerScanner scanner, string typeName) {
+    string name = scanner.readWord();
+    if (name.length == 0 || !scanner.take('=')) { markUnsupported(rt); return; }
+
+    int kind = 0;
+    if (typeName == "string") { kind = 1; }
+    if (typeName == "bool") { kind = 2; }
+
+    int save = scanner.position();
+    bool lowered = false;
+    string accessor = scanner.readWord();
+    if (accessor == "state" && scanner.take('.')) {
+        string stateCall = scanner.readWord();
+        string expected = "";
+        if (kind == 0) { expected = "stateInt"; }
+        if (kind == 1) { expected = "stateString"; }
+        if (kind == 2) { expected = "stateBool"; }
+        if (stateCall == expected && scanner.take('(') && scanner.readLiteralString()) {
+            string key = scanner.literalValue;
+            if (scanner.take(',') && scanner.readValue() && scanner.take(')')) {
+                int intPart = 0;
+                string stringPart = "";
+                bool boolPart = false;
+                if (kind == 0) { intPart = rt.valueInt(scanner); }
+                if (kind == 1) { stringPart = rt.valueText(scanner); }
+                if (kind == 2) { boolPart = rt.valueBool(scanner); }
+                if (kind == 0) { intPart = state.stateInt(key, intPart); }
+                if (kind == 1) { stringPart = state.stateString(key, stringPart); }
+                if (kind == 2) { boolPart = state.stateBool(key, boolPart); }
+                rt.bindLocal(name, kind, intPart, stringPart, boolPart);
+                lowered = true;
+            }
+        }
+    }
+    if (lowered) { return; }
+    scanner.setPosition(save);
+    if (!scanner.readValue()) { markUnsupported(rt); return; }
+    rt.bindLocal(name, kind, rt.valueInt(scanner), rt.valueText(scanner), rt.valueBool(scanner));
+}
+
+private void executeAssignment(handlerRuntime rt, handlerScanner scanner, string name) {
+    int at = rt.findLocal(name);
+    int save = scanner.position();
+    if (scanner.take('+')) {
+        if (scanner.take('+')) {
+            if (at >= 0 && rt.kinds[at] == 0) { rt.ints[at]++; }
+            return;
+        }
+        if (scanner.take('=')) {
+            if (scanner.readValue()) {
+                if (at >= 0 && rt.kinds[at] == 0) { rt.ints[at] += rt.valueInt(scanner); }
+            }
+            return;
+        }
+        scanner.setPosition(save);
+    }
+    if (!scanner.take('=')) { markUnsupported(rt); return; }
+    if (!scanner.readValue()) { markUnsupported(rt); return; }
+    if (at < 0) { return; }
+    if (scanner.valueKind == 3) {
+        int sourceIndex = rt.findLocal(scanner.valueString);
+        if (sourceIndex >= 0) { rt.copyLocal(sourceIndex, at); }
+        return;
+    }
+    rt.setValue(at, scanner.valueKind, rt.valueInt(scanner),
+        rt.valueText(scanner), rt.valueBool(scanner));
+}
+
+private void executeResponse(handlerRuntime rt, handlerScanner scanner) {
+    if (!scanner.take('.')) { markUnsupported(rt); return; }
+    string member = scanner.readWord();
+    if (!scanner.take('(')) { markUnsupported(rt); return; }
+    if (member == "setStatus") {
+        if (!scanner.readValue()) { markUnsupported(rt); return; }
+        int code = rt.valueInt(scanner);
+        rt.res.status(code);
+        rt.lastStatus = code;
+        return;
+    }
+    if (member == "send" || member == "json") {
+        // `response.json(object)` is a no-op in std; the dialect spelling with
+        // a literal is routed to send with the literal text. No serializer.
+        if (!scanner.readValue()) { markUnsupported(rt); return; }
+        string body = rt.valueText(scanner);
+        rt.res.send(body);
+        rt.lastBody = body;
+        rt.responded = true;
+        return;
+    }
+    if (member == "header") {
+        if (!scanner.readLiteralString()) { markUnsupported(rt); return; }
+        string headerName = scanner.literalValue;
+        if (!scanner.take(',')) { markUnsupported(rt); return; }
+        if (!scanner.readLiteralString()) { markUnsupported(rt); return; }
+        string headerValue = scanner.literalValue;
+        rt.res.header(headerName, headerValue);
+        rt.lastHeader = headerName;
+        rt.lastHeaderValue = headerValue;
+        return;
+    }
+    markUnsupported(rt);
+}
+
+private void executeLine(string line, handlerRuntime rt) {
+    handlerScanner scanner = new handlerScanner(line);
+    scanner.skipSpaces();
+    if (scanner.peek() == '/' && scanner.peekAt(1) == '/') { return; }
+
+    // Braces are not word characters: a bare `}`, `{` or `} else {` must be
+    // recognized before the word scanner, or the block stack never unwinds.
+    char lead = scanner.peek();
+    if (lead == '{' || lead == '}') {
+        int leadOpens = braceCount(line, '{');
+        int leadCloses = braceCount(line, '}');
+        if (lead == '}' && line.indexOf("else") >= 0) { executeElse(rt, true); return; }
+        if (leadCloses > 0 && leadOpens == 0) { rt.popFrame(); return; }
+        if (leadOpens > 0 && leadCloses == 0) {
+            rt.pushFrame(rt.active(), false, false);
+            return;
+        }
+        if (leadOpens > 0 && leadCloses > 0) { markUnsupported(rt); }
+        return;
+    }
+
+    string first = scanner.readWord();
+    if (first.length == 0) { return; }
+    if (first == "mod" || first == "import") { return; }
+
+    if (first == "if") { executeConditional(rt, scanner); return; }
+    if (first == "else") { executeElse(rt, false); return; }
+    if (first == "}" && line.indexOf("else") >= 0) { executeElse(rt, true); return; }
+
+    int opens = braceCount(line, '{');
+    int closes = braceCount(line, '}');
+    if (rt.active()) {
+        if (first == "return") { rt.stopped = true; return; }
+        if (first == "state") { executeStateCall(rt, scanner); return; }
+        if (first == "int" || first == "string" || first == "bool") {
+            executeDeclaration(rt, scanner, first);
+            return;
+        }
+        if (first == "response") { executeResponse(rt, scanner); return; }
+    }
+
+    // Structural lines and skipped branches: maintain block shape only.
+    // `}`-only lines are handled here (a `} else {` was handled above).
+    if (first == "}" && closes > 0 && opens == 0) { rt.popFrame(); return; }
+    if (opens > 0 && closes == 0) {
+        rt.pushFrame(rt.active(), false, false);
+        return;
+    }
+    if (closes > 0 && opens == 0) { rt.popFrame(); return; }
+    if (opens == 0 && closes == 0 && rt.active()) {
+        // A bare identifier reaching here is a plain assignment.
+        handlerScanner assign = new handlerScanner(line);
+        assign.skipSpaces();
+        string assignName = assign.readWord();
+        if (assignName.length > 0) {
+            executeAssignment(rt, assign, assignName);
+            return;
+        }
+    }
+    if (rt.active()) { rt.unsupported++; }
+}
+
+// Module globals are read-only; mutation goes through a global instance's
+// method (the same shape session.sr uses for its store).
+class handlerCounter {
+    public int unsupported;
+
+    construct {
+        this.unsupported = 0;
+    }
+
+    public void set(int n) { this.unsupported = n; }
+    public int get() { return this.unsupported; }
+}
+
+private handlerCounter counter = new handlerCounter();
+
+// Total unsupported lines seen by the most recent executeInto call. Tests
+// normally read `program.unsupported` on their own caller-owned instance.
+public int unsupportedCount() {
+    return counter.get();
+}
+
+// CreateDirectoryA does not create intermediate parents. Walk the path one
+// segment at a time so `<exe>/cache/<domain>/server` exists even on a fresh
+// install; an existing segment is a harmless no-op.
+private void ensureDir(string dir) {
+    string sofar = "";
+    for (int i = 0; i <= dir.length; i++) {
+        if (i == dir.length || dir[i] == '/' || dir[i] == '\\') {
+            string step = dir.substr(0).substr(0, i);
+            if (step.length > 2) { fs.createDir(step); }
+        }
+    }
+}
+
+// Path of the handler source inside the site directory.
+public string sourcePath(string siteRoot, string logicPath) {
+    if (logicPath.length == 0) { return ""; }
+    if (siteRoot.length == 0) { return logicPath; }
+    string tail = siteRoot.substr(siteRoot.length - 1);
+    if (tail == "/" || tail == "\\") { return siteRoot + logicPath; }
+    return siteRoot + "/" + logicPath;
+}
+
+// Flat, collision-resistant cache key for a relative logic path.
+public string cacheKey(string logicPath) {
+    string key = "";
+    for (int i = 0; i < logicPath.length; i++) {
+        char c = logicPath[i];
+        if (c == '/' || c == '\\' || c == ':' || c == '.' || c == ' ') { key += "_"; }
+        else { key += (string)c; }
+    }
+    return "handler_" + key + ".lowered";
+}
+
+// Read, lower, cache and fill a caller-owned program. The record holds the
+// FNV-1 + byte size of the ORIGINAL source (cache.recordSource), exactly like
+// the .eml pages in assets.sr, so a touch never rebuilds a handler.
+public void loadInto(handlerProgram program, string siteRoot, string cacheDir, string logicPath) {
+    program.path = sourcePath(siteRoot, logicPath);
+    program.source = "";
+    program.etag = "";
+    program.unsupported = 0;
+    program.cacheHit = false;
+    program.rebuilt = false;
+    program.responded = false;
+    program.lastStatus = 200;
+    program.lastHeader = "";
+    program.lastHeaderValue = "";
+    program.lastBody = "";
+    if (logicPath.length == 0 || !fs.exists(program.path)) { return; }
+
+    string source = fs.readString(program.path);
+    program.etag = (string)hash.fnv1(source);
+    ensureDir(cacheDir);
+    string key = cacheKey(logicPath);
+    cacheStore store = new cacheStore();
+    string artifact = store.artifactPath(cacheDir, key);
+    string record = store.recordPath(cacheDir, key);
+    if (fs.exists(record) && cache.isFresh(program.path, record) && fs.exists(artifact)) {
+        program.source = fs.readString(artifact);
+        program.cacheHit = true;
+        return;
+    }
+    lowerResult lowered = new lowerResult();
+    dialect.lowerStateInto(lowered, source);
+    program.source = lowered.source;
+    fs.writeString(artifact, program.source);
+    cache.recordSource(program.path, record);
+    program.rebuilt = true;
+}
+
+// Interpret the lowered source against a caller-owned response instance.
+public void executeInto(handlerProgram program, response res, string method, string path) {
+    handlerRuntime rt = new handlerRuntime(res, method, path);
+    string[] lines = splitLines(program.source);
+    int count = lines.length;
+    if (count > 2000) { count = 2000; }
+    int processed = 0;
+    for (int i = 0; i < count; i++) {
+        if (processed >= 1000) { break; }
+        processed++;
+        executeLine(lines[i], rt);
+        if (rt.stopped) { break; }
+    }
+    program.unsupported = rt.unsupported;
+    program.lastBody = rt.lastBody;
+    program.lastStatus = rt.lastStatus;
+    program.lastHeader = rt.lastHeader;
+    program.lastHeaderValue = rt.lastHeaderValue;
+    program.responded = rt.responded;
+    counter.set(rt.unsupported);
+}
