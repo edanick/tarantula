@@ -1,0 +1,440 @@
+import * from fs;
+import * from config;
+import * from metrics;
+import * from site;
+
+// Metrics checks live in their own binary (tests12.srp). As with the other
+// concerns, the bootstrap compiler faults at startup when too many modules
+// are linked into one executable, so this suite imports only fs, config,
+// metrics and site.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+private string repeat(string ch, int count) {
+    string result = "";
+    for (int i = 0; i < count; i++) { result += ch; }
+    return result;
+}
+
+private int findText(string haystack, string needle) {
+    if (needle.length == 0) { return 0; }
+    for (int i = 0; i + needle.length <= haystack.length; i++) {
+        string tail = haystack.substr(i);
+        if (tail.substr(0, needle.length) == needle) { return i; }
+    }
+    return -1;
+}
+
+private int pathIndex(metricStore store, string path) {
+    for (int i = 0; i < store.paths.length; i++) {
+        if (store.paths[i] == path) { return i; }
+    }
+    return -1;
+}
+
+public void checkConfigDefaults() {
+    metricConfig defaults = new metricConfig();
+    expect(!defaults.enabled, 1);
+    expect(defaults.path == "health/metrics", 2);
+    expect(defaults.format == "text", 3);
+    expect(defaults.maxPaths == 64, 4);
+    expect(!defaults.perPath, 5);
+
+    // A site without a `metrics` object keeps the defaults and stays disabled.
+    configNode absent = new configNode();
+    metricConfig untouched = new metricConfig();
+    metrics.configureMetricsInto(untouched, absent);
+    expect(!untouched.enabled, 6);
+    expect(untouched.path == "health/metrics", 7);
+    expect(metrics.metricPath(untouched) == "health/metrics", 8);
+    expect(!metrics.isMetricsPath(untouched, "health/metrics"), 9);
+
+    metricConfig adopted = new metricConfig();
+    adopted.adopt(defaults);
+    expect(adopted.enabled == defaults.enabled, 10);
+    expect(adopted.path == defaults.path, 11);
+    expect(adopted.format == defaults.format, 12);
+    expect(adopted.maxPaths == defaults.maxPaths, 13);
+    expect(adopted.perPath == defaults.perPath, 14);
+
+    metricSnapshot snapDefaults = new metricSnapshot();
+    expect(snapDefaults.total == 0 && snapDefaults.samples == 0, 15);
+    expect(snapDefaults.totalMs == 0.0, 16);
+    metricSnapshot snapAdopted = new metricSnapshot();
+    snapDefaults.total = 3;
+    snapAdopted.adopt(snapDefaults);
+    expect(snapAdopted.total == 3, 17);
+
+    metricStore store = new metricStore();
+    expect(store.paths.length == 0 && store.counts.length == 0, 18);
+    metricConfig recording = new metricConfig();
+    config.parseConfigInto(absent, "{ enabled: true, per_path: true }");
+    metrics.configureMetricsInto(recording, absent);
+    metrics.recordInto(store, recording, "x", 200, 5.0, false);
+    metricStore storeCopy = new metricStore();
+    storeCopy.adopt(store);
+    expect(storeCopy.paths.length == 1 && storeCopy.paths[0] == "x", 19);
+    expect(storeCopy.total == 1 && storeCopy.counts[0] == 1, 19);
+    printline("metrics config defaults and adopt ok");
+}
+
+public void checkParsingAndBounds() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, path: \"probe/stats\", format: \"json\", "
+        + "max_paths: 7, per_path: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+    expect(cfg.enabled, 20);
+    expect(cfg.path == "probe/stats", 21);
+    expect(cfg.format == "json", 22);
+    expect(cfg.maxPaths == 7, 23);
+    expect(cfg.perPath, 24);
+
+    // A partial config returns every omitted key to its documented default.
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig partial = new metricConfig();
+    metrics.configureMetricsInto(partial, node);
+    expect(partial.enabled, 25);
+    expect(partial.path == "health/metrics", 26);
+    expect(partial.format == "text", 27);
+    expect(partial.maxPaths == 64, 28);
+    expect(!partial.perPath, 29);
+
+    // Path length is bounded; max_paths clamps to [1, 1024].
+    string longPath = repeat("x", 128);
+    config.parseConfigInto(node,
+        "{ enabled: true, path: \"" + longPath + "\", max_paths: 5000 }");
+    metricConfig bounded = new metricConfig();
+    metrics.configureMetricsInto(bounded, node);
+    expect(bounded.path.length == 128, 30);
+    expect(bounded.maxPaths == 1024, 31);
+
+    config.parseConfigInto(node,
+        "{ enabled: true, path: \"" + repeat("y", 200) + "\", max_paths: 0 }");
+    metricConfig oversized = new metricConfig();
+    metrics.configureMetricsInto(oversized, node);
+    expect(oversized.path == "health/metrics", 32);
+    expect(oversized.maxPaths == 1, 33);
+
+    // Absolute, traversal and drive/backslash paths are refused; they keep the
+    // default rather than being partially trusted.
+    config.parseConfigInto(node, "{ enabled: true, path: \"/absolute\" }");
+    metricConfig absolute = new metricConfig();
+    metrics.configureMetricsInto(absolute, node);
+    expect(absolute.path == "health/metrics", 34);
+
+    config.parseConfigInto(node, "{ enabled: true, path: \"../escape\" }");
+    metricConfig traversal = new metricConfig();
+    metrics.configureMetricsInto(traversal, node);
+    expect(traversal.path == "health/metrics", 35);
+
+    config.parseConfigInto(node, "{ enabled: true, path: \"a\\\\b\" }");
+    metricConfig backslash = new metricConfig();
+    metrics.configureMetricsInto(backslash, node);
+    expect(backslash.path == "health/metrics", 36);
+
+    config.parseConfigInto(node, "{ enabled: true, path: \"C:stats\" }");
+    metricConfig drive = new metricConfig();
+    metrics.configureMetricsInto(drive, node);
+    expect(drive.path == "health/metrics", 37);
+
+    config.parseConfigInto(node, "{ enabled: true, format: \"xml\" }");
+    metricConfig badFormat = new metricConfig();
+    metrics.configureMetricsInto(badFormat, node);
+    expect(badFormat.format == "text", 38);
+    config.parseConfigInto(node, "{ enabled: true, format: \"JSON\" }");
+    metricConfig upperFormat = new metricConfig();
+    metrics.configureMetricsInto(upperFormat, node);
+    expect(upperFormat.format == "json", 39);
+    printline("metrics config parsing and bounds ok");
+}
+
+public void checkPathMatching() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    expect(metrics.isMetricsPath(cfg, "health/metrics"), 40);
+    expect(metrics.isMetricsPath(cfg, "/health/metrics"), 41);
+    expect(metrics.isMetricsPath(cfg, "/health/metrics?scrape=1"), 42);
+    expect(!metrics.isMetricsPath(cfg, "health/live"), 43);
+    expect(!metrics.isMetricsPath(cfg, "/"), 44);
+    expect(!metrics.isMetricsPath(cfg, ""), 45);
+
+    config.parseConfigInto(node,
+        "{ enabled: true, path: \"admin/stats/\" }");
+    metricConfig configured = new metricConfig();
+    metrics.configureMetricsInto(configured, node);
+    expect(configured.path == "admin/stats", 46);
+    expect(metrics.isMetricsPath(configured, "admin/stats"), 47);
+    expect(metrics.isMetricsPath(configured, "/admin/stats"), 48);
+    expect(!metrics.isMetricsPath(configured, "health/metrics"), 49);
+    printline("metrics path matching ok");
+}
+
+public void checkBucketsAndRateLimit() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricStore store = new metricStore();
+    metrics.recordInto(store, cfg, "a", 200, 10.0, false);
+    metrics.recordInto(store, cfg, "a", 204, 20.0, false);
+    metrics.recordInto(store, cfg, "a", 301, 30.0, false);
+    metrics.recordInto(store, cfg, "a", 404, 40.0, true);
+    metrics.recordInto(store, cfg, "a", 503, 50.0, false);
+    metrics.recordInto(store, cfg, "a", 199, 5.0, false);
+
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+    expect(snap.total == 6, 50);
+    expect(snap.status2xx == 2, 51);
+    expect(snap.status3xx == 1, 52);
+    expect(snap.status4xx == 1, 53);
+    expect(snap.status5xx == 1, 54);
+    expect(snap.rateLimited == 1, 55);
+    expect(snap.samples == 6, 56);
+    expect(snap.totalMs == 155.0, 57);
+
+    // A disabled policy records nothing: no invisible counters grow.
+    metricConfig disabled = new metricConfig();
+    metricStore untouched = new metricStore();
+    metrics.recordInto(untouched, disabled, "a", 500, 99.0, true);
+    metricSnapshot empty = new metricSnapshot();
+    metrics.snapshotInto(empty, untouched);
+    expect(empty.total == 0 && empty.status5xx == 0, 58);
+    expect(empty.rateLimited == 0 && empty.samples == 0, 59);
+    printline("metrics status buckets and rate-limit count ok");
+}
+
+public void checkDurationBoundsAndAverage() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricStore store = new metricStore();
+    metrics.recordInto(store, cfg, "a", 200, -5.0, false);
+    metrics.recordInto(store, cfg, "a", 200, 10.5, false);
+    metrics.recordInto(store, cfg, "a", 200, 30.0, false);
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+    expect(snap.totalMs == 40.5, 60);
+    expect(snap.samples == 3, 61);
+
+    string body = metrics.renderMetrics(cfg, snap, store);
+    expect(findText(body, "duration_ms_total 40.50\n") >= 0, 62);
+    expect(findText(body, "duration_ms_avg 13.50\n") >= 0, 63);
+
+    // One absurd sample is clamped to a day rather than poisoning the average.
+    metrics.recordInto(store, cfg, "a", 200, 100000000.0, false);
+    metrics.snapshotInto(snap, store);
+    expect(snap.totalMs == 86400040.5, 64);
+    expect(snap.samples == 4, 65);
+    printline("metrics duration accumulation and average ok");
+}
+
+public void checkPerPathBound() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, per_path: true, max_paths: 3 }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricStore store = new metricStore();
+    metrics.recordInto(store, cfg, "a", 200, 10.0, false);
+    metrics.recordInto(store, cfg, "a", 201, 20.0, false);
+    metrics.recordInto(store, cfg, "b", 404, 30.0, false);
+    metrics.recordInto(store, cfg, "c", 200, 40.0, false);
+    metrics.recordInto(store, cfg, "d", 200, 50.0, false);
+
+    expect(store.paths.length == 3, 70);
+    expect(store.counts.length == 3 && store.sums.length == 3, 71);
+    expect(store.samples.length == 3, 72);
+    int a = pathIndex(store, "a");
+    expect(a >= 0 && store.counts[a] == 2, 73);
+    expect(store.sums[a] == 30.0 && store.samples[a] == 2, 74);
+    expect(pathIndex(store, "d") < 0, 75);
+
+    // Totals still include the request whose per-path slot did not fit.
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+    expect(snap.total == 5 && snap.status2xx == 4, 76);
+    expect(snap.totalMs == 150.0, 77);
+    printline("metrics bounded per-path array ok");
+}
+
+public void checkRenderText() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricSnapshot snap = new metricSnapshot();
+    snap.total = 12;
+    snap.status2xx = 9;
+    snap.status3xx = 1;
+    snap.status4xx = 1;
+    snap.status5xx = 1;
+    snap.rateLimited = 1;
+    snap.totalMs = 123.45;
+    snap.samples = 12;
+    metricStore store = new metricStore();
+
+    string expected = "requests_total 12\n"
+        + "requests_2xx 9\n"
+        + "requests_3xx 1\n"
+        + "requests_4xx 1\n"
+        + "requests_5xx 1\n"
+        + "rate_limited 1\n"
+        + "duration_ms_total 123.45\n"
+        + "duration_ms_avg 10.28\n"
+        + "samples 12\n";
+    expect(metrics.renderMetrics(cfg, snap, store) == expected, 80);
+    printline("metrics text render shape ok");
+}
+
+public void checkRenderJson() {
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true, format: \"json\" }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricSnapshot snap = new metricSnapshot();
+    snap.total = 12;
+    snap.status2xx = 9;
+    snap.status3xx = 1;
+    snap.status4xx = 1;
+    snap.status5xx = 1;
+    snap.rateLimited = 1;
+    snap.totalMs = 123.45;
+    snap.samples = 12;
+    metricStore store = new metricStore();
+
+    string expected = "{\"requests_total\":12,\"requests_2xx\":9,"
+        + "\"requests_3xx\":1,\"requests_4xx\":1,\"requests_5xx\":1,"
+        + "\"rate_limited\":1,\"duration_ms_total\":123.45,"
+        + "\"duration_ms_avg\":10.28,\"samples\":12}";
+    expect(metrics.renderMetrics(cfg, snap, store) == expected, 90);
+    expect(findText(expected, "\"samples\":12") >= 0, 91);
+    printline("metrics JSON render shape ok");
+}
+
+public void checkRenderPerPath() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, per_path: true }");
+    metricConfig textCfg = new metricConfig();
+    metrics.configureMetricsInto(textCfg, node);
+    config.parseConfigInto(node,
+        "{ enabled: true, per_path: true, format: \"json\" }");
+    metricConfig jsonCfg = new metricConfig();
+    metrics.configureMetricsInto(jsonCfg, node);
+
+    metricStore store = new metricStore();
+    metrics.recordInto(store, textCfg, "health/live", 200, 10.0, false);
+    metrics.recordInto(store, textCfg, "health/live", 200, 20.0, false);
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+
+    string text = metrics.renderMetrics(textCfg, snap, store);
+    expect(findText(text, "path health/live requests 2") >= 0, 100);
+    expect(findText(text, "duration_ms_total 30.00 samples 2\n") >= 0, 101);
+
+    string json = metrics.renderMetrics(jsonCfg, snap, store);
+    expect(findText(json, "\"path:health/live:requests\":2") >= 0, 102);
+    expect(findText(json, "\"path:health/live:samples\":2") >= 0, 103);
+
+    // With per_path off the same store renders no path lines at all.
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig plain = new metricConfig();
+    metrics.configureMetricsInto(plain, node);
+    string plainBody = metrics.renderMetrics(plain, snap, store);
+    expect(findText(plainBody, "path ") < 0, 104);
+    printline("metrics per-path render ok");
+}
+
+public void checkReset() {
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: true, per_path: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+
+    metricStore store = new metricStore();
+    metrics.recordInto(store, cfg, "x", 200, 10.0, false);
+    metrics.reset(store);
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+    expect(snap.total == 0 && snap.status2xx == 0, 110);
+    expect(snap.rateLimited == 0 && snap.totalMs == 0.0, 111);
+    expect(snap.samples == 0, 112);
+    expect(store.paths.length == 0 && store.counts.length == 0, 113);
+    expect(store.sums.length == 0 && store.samples.length == 0, 114);
+
+    // A fresh store renders the same zeroed body as a reset one.
+    metricStore fresh = new metricStore();
+    expect(metrics.renderMetrics(cfg, snap, store)
+        == metrics.renderMetrics(cfg, snap, fresh), 115);
+    printline("metrics reset ok");
+}
+
+public void checkSiteWiring() {
+    fs.createDir("tests/output");
+    string manifest = configFile("metrics_site.cfg",
+        "{ domain: \"localhost\", port: 18092, "
+        + "metrics: { enabled: true, path: \"health/metrics\", format: \"text\", "
+        + "per_path: true, max_paths: 8 }, "
+        + "health: { enabled: true } }");
+    siteConfig cfg = new siteConfig();
+    site.readInto(cfg, manifest);
+    expect(cfg.metrics.enabled, 120);
+    expect(cfg.metrics.path == "health/metrics", 121);
+    expect(cfg.metrics.format == "text", 122);
+    expect(cfg.metrics.perPath, 123);
+    expect(cfg.metrics.maxPaths == 8, 124);
+    expect(cfg.health.enabled, 125);
+
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(cfg);
+    expect(adopted.metrics.enabled, 126);
+    expect(adopted.metrics.path == "health/metrics", 127);
+    expect(adopted.metrics.maxPaths == 8, 128);
+    expect(adopted.health.enabled, 129);
+
+    siteConfig bare = new siteConfig();
+    site.readInto(bare, configFile("metrics_absent.cfg", "{ domain: \"localhost\" }"));
+    expect(!bare.metrics.enabled, 130);
+    expect(bare.metrics.path == "health/metrics", 131);
+    printline("metrics site config wiring ok");
+}
+
+public void checkUniqueNames() {
+    // All seven qualified exports are called together in this binary. A
+    // same-name same-arity export in another module would collide at link time.
+    configNode node = new configNode();
+    config.parseConfigInto(node, "{ enabled: true }");
+    metricConfig cfg = new metricConfig();
+    metrics.configureMetricsInto(cfg, node);
+    expect(metrics.isMetricsPath(cfg, metrics.metricPath(cfg)), 140);
+    metricStore store = new metricStore();
+    metrics.recordInto(store, cfg, "x", 200, 1.0, false);
+    metricSnapshot snap = new metricSnapshot();
+    metrics.snapshotInto(snap, store);
+    string body = metrics.renderMetrics(cfg, snap, store);
+    expect(findText(body, "requests_total 1") >= 0, 141);
+    metrics.reset(store);
+    expect(store.total == 0, 142);
+    printline("metrics export names are unique ok");
+}

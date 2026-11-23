@@ -11,6 +11,7 @@ import * from health;
 import * from ratelimit;
 import * from time;
 import * from tracing;
+import * from metrics;
 
 mod export dispatch;
 
@@ -40,6 +41,29 @@ private traceRecord currentRecord = new traceRecord();
 // from the site config into this module singleton, and `routeRequest` copies it
 // into a caller-owned local before the cross-module calls.
 private healthConfig currentHealth = new healthConfig();
+
+// Metrics (SPEC §11) keep one live policy and one in-memory counter store per
+// process, exactly like the rate limiter. Both are module singletons and are
+// only ever copied into caller-owned locals before a cross-module call. The
+// counters start empty on every configure/restart and are never persisted.
+private metricConfig currentMetrics = new metricConfig();
+private metricStore currentMetricsStore = new metricStore();
+
+// A caller-owned one-shot marker. `routeRequest` marks it when it answers the
+// metrics endpoint itself; `handle` then skips that request's counter update
+// so a scrape cannot inflate the numbers it is reading. Preflights answered
+// before the metrics check stay unmarked and are counted.
+class dispatchMetricsHit {
+    public bool answered;
+
+    construct {
+        this.answered = false;
+    }
+
+    public void mark() {
+        this.answered = true;
+    }
+}
 
 public int configuredPort() {
     return currentSite.port;
@@ -72,6 +96,14 @@ public void configure(string manifestFile) {
     healthConfig loadedHealth = new healthConfig();
     loadedHealth.adopt(loadedSite.health);
     currentHealth.adopt(loadedHealth);
+
+    // The site reader already parsed `metrics`; copy it through a local and a
+    // same-module adopt, then start a fresh empty counter store.
+    metricConfig loadedMetrics = new metricConfig();
+    loadedMetrics.adopt(loadedSite.metrics);
+    currentMetrics.adopt(loadedMetrics);
+    metricStore freshMetricsStore = new metricStore();
+    currentMetricsStore.adopt(freshMetricsStore);
 
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
@@ -178,6 +210,25 @@ private int answerHealth(healthConfig cfg, response res, string cleanPath) {
     return statusOf(res);
 }
 
+// The metrics endpoint is answered by the server itself, like a health probe.
+// The caller has already attached the security headers and request id and has
+// taken a caller-owned copy of the config and the live store. Nothing here
+// touches the counter store, so a scrape never counts itself. Returns the
+// written status (always 200) for a matching path.
+private int answerMetrics(metricConfig cfg, metricSnapshot snap, metricStore store,
+                          response res) {
+    string body = metrics.renderMetrics(cfg, snap, store);
+    if (cfg.format == "json") {
+        res.header("Content-Type", "application/json");
+    } else {
+        res.header("Content-Type", "text/plain");
+    }
+    res.header("Cache-Control", "no-store");
+    res.status(200);
+    res.send(body);
+    return statusOf(res);
+}
+
 // std `response` exposes no status getter and a handler may choose its own
 // status, so the status line in the pure builder is the single source of truth.
 // `render("")` does not write to the socket; the first 12 characters are
@@ -219,20 +270,39 @@ public void handle(request req, response res) {
     if (localTrace.enabled) { res.header(tracing.headerName(localTrace), started.id); }
 
     currentRecord.adopt(started);
-    int status = routeRequest(req, res, rawPath, method);
+
+    // One cleaned path for both routing and the metrics counter; `routeRequest`
+    // marks the hit when it answers a scrape itself.
+    string clean = router.cleanPath(rawPath);
+    dispatchMetricsHit hit = new dispatchMetricsHit();
+    int status = routeRequest(req, res, clean, rawPath, method, hit);
 
     // Same-module adopt back into a fresh caller-owned local: the one live
     // holder stays private to this module and finishInto sees a local copy.
     traceRecord finished = new traceRecord();
     finished.adopt(currentRecord);
-    tracing.finishInto(finished, localTrace, res, method, rawPath, status, time.now());
+    float64 endedAt = time.now();
+    tracing.finishInto(finished, localTrace, res, method, rawPath, status, endedAt);
+
+    // Exactly one counter update per request, at the very end. Health probes
+    // and preflights are real requests and are counted; only the metrics
+    // endpoint itself is skipped. Both module globals are copied into locals
+    // first and the updated store is adopted back through a same-module call.
+    if (!hit.answered) {
+        metricConfig localMetrics = new metricConfig();
+        localMetrics.adopt(currentMetrics);
+        metricStore liveStore = new metricStore();
+        liveStore.adopt(currentMetricsStore);
+        float64 elapsed = endedAt - started.startedAt;
+        metrics.recordInto(liveStore, localMetrics, clean, status, elapsed, status == 429);
+        currentMetricsStore.adopt(liveStore);
+    }
 }
 
 // All former early exits of handle now return the status actually written to
 // `res`. handle owns the single begin/finish pair, so every path logs once.
-private int routeRequest(request req, response res, string rawPath, string method) {
-    string clean = router.cleanPath(rawPath);
-
+private int routeRequest(request req, response res, string clean, string rawPath,
+                         string method, dispatchMetricsHit hit) {
     // Cross-module calls must receive caller-owned locals, never the module
     // singletons (the bootstrap compiler faults on global instances crossing
     // a module boundary). Copy the singletons into locals with same-module
@@ -269,14 +339,28 @@ private int routeRequest(request req, response res, string rawPath, string metho
     // and static files. `session.begin` already ran in `handle`, so a first-visit
     // probe may carry a Set-Cookie; that preserves the one-session-per-request
     // invariant and is harmless to a probe that only reads status and body.
-    // Metrics and TLS remain out of scope; only these two paths are special.
     healthConfig localHealth = new healthConfig();
     localHealth.adopt(currentHealth);
     int healthCode = answerHealth(localHealth, res, clean);
     if (healthCode >= 0) { return healthCode; }
 
-    // Rate limiting is the last preflight before routing. OPTIONS preflights
-    // and health probes already returned above. Copy the module globals into
+    // Metrics (SPEC §11) are server-owned too: same headers and request id,
+    // also exempt from rate limiting, and — unlike a health probe — never
+    // recorded in the counters it prints. A caller-owned copy of the store is
+    // snapshotted for rendering; only primitives and locals cross the boundary.
+    metricConfig localMetrics = new metricConfig();
+    localMetrics.adopt(currentMetrics);
+    if (metrics.isMetricsPath(localMetrics, clean)) {
+        metricStore snapshotStore = new metricStore();
+        snapshotStore.adopt(currentMetricsStore);
+        metricSnapshot snap = new metricSnapshot();
+        metrics.snapshotInto(snap, snapshotStore);
+        hit.mark();
+        return answerMetrics(localMetrics, snap, snapshotStore, res);
+    }
+
+    // Rate limiting is the last preflight before routing. OPTIONS preflights,
+    // health probes and metrics scrapes already returned above. Copy the globals into
     // locals, run the bounded check, then adopt the updated local store back.
     rateLimitConfig rateCfg = new rateLimitConfig();
     rateCfg.adopt(currentRateConfig);

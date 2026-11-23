@@ -1,0 +1,19 @@
+import * from metrics_checks;
+
+// Metrics checks live in their own binary (tests12.srp); the bootstrap
+// compiler faults at startup when every concern is linked into one executable.
+void main() {
+    metrics_checks.checkConfigDefaults();
+    metrics_checks.checkParsingAndBounds();
+    metrics_checks.checkPathMatching();
+    metrics_checks.checkBucketsAndRateLimit();
+    metrics_checks.checkDurationBoundsAndAverage();
+    metrics_checks.checkPerPathBound();
+    metrics_checks.checkRenderText();
+    metrics_checks.checkRenderJson();
+    metrics_checks.checkRenderPerPath();
+    metrics_checks.checkReset();
+    metrics_checks.checkSiteWiring();
+    metrics_checks.checkUniqueNames();
+    printline("all metrics checks passed");
+}

@@ -1,0 +1,28 @@
+{
+    name: "metrics_site",
+    domain: "localhost",
+    port: 18092,
+    public: "public",
+    metrics: {
+        enabled: true,
+        path: "health/metrics",
+        format: "text",
+        per_path: true
+    },
+    health: {
+        enabled: true
+    },
+    rate_limit: {
+        enabled: true,
+        window_ms: 60000,
+        max: 1,
+        key_header: "X-Client"
+    },
+    request_id: {
+        enabled: true,
+        header: "X-Request-Id",
+        accept_incoming: true,
+        log_file: "output/metrics_trace.log",
+        log_enabled: true
+    }
+}

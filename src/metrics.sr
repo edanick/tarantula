@@ -1,0 +1,479 @@
+import * from config;
+
+mod export metrics;
+
+// In-process request metrics, served on a configured path (SPEC §11).
+//
+// A site opts in with a `metrics` object in its `.srp` manifest. When enabled,
+// `dispatch` answers the configured path itself, before rate limiting and
+// before routing: no handler, no asset resolution and — crucially — no entry
+// in the counters the endpoint prints. Every other request (including health
+// probes and CORS preflights) is recorded exactly once at the end of
+// `dispatch.handle`.
+//
+// The numbers are the server's own, deliberately narrow: total requests, the
+// four status classes, rate-limit rejections, and a running duration total /
+// sample count from which the average is derived. They live only in memory:
+// one store per server process, empty on every start and never persisted or
+// shared between instances. There are no histograms, percentiles or Prom-
+// etheus exposition here.
+//
+// Every export takes a primitive or a caller-owned instance. Nothing returns
+// a class for a caller to read fields off, and no module-global instance is
+// ever handed to a cross-module call (both are bootstrap-compiler landmines
+// documented in docs/DECISIONS.md). The one live store is a dispatch module
+// singleton, filled and read back through this module's `adopt` methods,
+// exactly like the site/cache/health singletons. Export names are unique
+// project-wide: a same-name same-arity export in another module collides in
+// dispatch even when the call site is qualified.
+
+private int metricsPathChars() {
+    return 128;
+}
+
+// max_paths is clamped to this ceiling; the default is 64.
+private int maxPathLimit() {
+    return 1024;
+}
+
+// Keep the whole body strictly below 8 KiB, including the trailing newlines.
+private int metricsBodyChars() {
+    return 8000;
+}
+
+// A single absurd duration must not poison the running total or the average.
+private int maxSampleMs() {
+    return 86400000;
+}
+
+private string metricsBounded(string text, int limit) {
+    if (text.length > limit) { return text.substr(0, limit); }
+    return text;
+}
+
+// Paths are compared without a leading slash, a trailing slash or a query,
+// the same spelling `router.cleanPath` produces. Normalizing both sides means
+// a configured "/health/metrics" and a request for "/health/metrics?x=1"
+// still match the default "health/metrics".
+private string metricsNormalizedPath(string path) {
+    string result = path;
+    int query = -1;
+    for (int i = 0; i < result.length; i++) {
+        if (result[i] == '?') { query = i; break; }
+    }
+    if (query >= 0) { result = result.substr(0, query); }
+    while (result.length > 0 && result[0] == '/') { result = result.substr(1); }
+    while (result.length > 0 && result[result.length - 1] == '/') {
+        result = result.substr(0, result.length - 1);
+    }
+    return result;
+}
+
+// A configured path stays relative to the site: no absolute or drive prefix,
+// no backslash, no control characters and no `..` traversal. An unsafe value
+// keeps the documented default rather than being partially trusted.
+private bool safeConfiguredPath(string path) {
+    if (path.length == 0 || path.length > metricsPathChars()) { return false; }
+    char first = path[0];
+    if (first == '/' || first == '\\' || first == ':') { return false; }
+    for (int i = 0; i < path.length; i++) {
+        char c = path[i];
+        if (c == ':' || c == '\\' || (int)c < 32 || (int)c == 127) { return false; }
+        if (c == '.' && i + 1 < path.length && path[i + 1] == '.') { return false; }
+    }
+    return true;
+}
+
+class metricConfig {
+    public bool enabled;
+    public string path;
+    public string format;
+    public int maxPaths;
+    public bool perPath;
+
+    construct {
+        this.enabled = false;
+        this.path = "health/metrics";
+        this.format = "text";
+        this.maxPaths = 64;
+        this.perPath = false;
+    }
+
+    // Same-module copy. `dispatch` fills a caller-owned local from its module
+    // singleton with this method before reading any field.
+    public void adopt(metricConfig other) {
+        this.enabled = other.enabled;
+        this.path = other.path;
+        this.format = other.format;
+        this.maxPaths = other.maxPaths;
+        this.perPath = other.perPath;
+    }
+}
+
+// A caller-owned copy of the totals, filled by `snapshotInto` for rendering.
+// Keeping the render inputs in two plain instances means `renderMetrics` never
+// has to reach into a module global (or into a cross-module class return).
+class metricSnapshot {
+    public int total;
+    public int status2xx;
+    public int status3xx;
+    public int status4xx;
+    public int status5xx;
+    public int rateLimited;
+    public float64 totalMs;
+    public int samples;
+
+    construct {
+        this.total = 0;
+        this.status2xx = 0;
+        this.status3xx = 0;
+        this.status4xx = 0;
+        this.status5xx = 0;
+        this.rateLimited = 0;
+        this.totalMs = 0.0;
+        this.samples = 0;
+    }
+
+    public void adopt(metricSnapshot other) {
+        this.total = other.total;
+        this.status2xx = other.status2xx;
+        this.status3xx = other.status3xx;
+        this.status4xx = other.status4xx;
+        this.status5xx = other.status5xx;
+        this.rateLimited = other.rateLimited;
+        this.totalMs = other.totalMs;
+        this.samples = other.samples;
+    }
+}
+
+// The live counters. The first group is process-wide; the four parallel
+// arrays exist only when `perPath` is on and are capped by `maxPaths`.
+// `requestSamples` is the process-wide sample count; the array named
+// `samples` is the per-path one, matching the documented field spelling.
+class metricStore {
+    public int total;
+    public int status2xx;
+    public int status3xx;
+    public int status4xx;
+    public int status5xx;
+    public int rateLimited;
+    public float64 totalMs;
+    public int requestSamples;
+    public string[] paths;
+    public int[] counts;
+    public float64[] sums;
+    public int[] samples;
+
+    construct {
+        this.total = 0;
+        this.status2xx = 0;
+        this.status3xx = 0;
+        this.status4xx = 0;
+        this.status5xx = 0;
+        this.rateLimited = 0;
+        this.totalMs = 0.0;
+        this.requestSamples = 0;
+        this.paths = [];
+        this.counts = [];
+        this.sums = [];
+        this.samples = [];
+    }
+
+    // Deep copy of all four arrays: whichever way either core compiler treats
+    // array assignment, the local `dispatch` mutates stays independent of the
+    // module singleton. Bounded by maxPathLimit().
+    public void adopt(metricStore other) {
+        this.total = other.total;
+        this.status2xx = other.status2xx;
+        this.status3xx = other.status3xx;
+        this.status4xx = other.status4xx;
+        this.status5xx = other.status5xx;
+        this.rateLimited = other.rateLimited;
+        this.totalMs = other.totalMs;
+        this.requestSamples = other.requestSamples;
+        this.paths = [];
+        this.counts = [];
+        this.sums = [];
+        this.samples = [];
+        // The ceiling is read up front so the deep-copy loop below stays plain
+        // metricsBounded array work and cannot be told to grow by a hostile store.
+        int ceiling = maxPathLimit();
+        int n = other.paths.length;
+        if (other.counts.length < n) { n = other.counts.length; }
+        if (other.sums.length < n) { n = other.sums.length; }
+        if (other.samples.length < n) { n = other.samples.length; }
+        if (n > ceiling) { n = ceiling; }
+        for (int i = 0; i < n; i++) {
+            this.paths.push(other.paths[i]);
+            this.counts.push(other.counts[i]);
+            this.sums.push(other.sums[i]);
+            this.samples.push(other.samples[i]);
+        }
+    }
+
+    // Private guts: position of a path, or -1. Kept on the class so the public
+    // surface stays primitive/caller-owned.
+    private int findPath(string path) {
+        for (int i = 0; i < this.paths.length; i++) {
+            if (this.paths[i] == path) { return i; }
+        }
+        return -1;
+    }
+}
+
+// Saturating increment: a counter never wraps back to zero.
+private int bump(int value) {
+    if (value >= 2147483647) { return value; }
+    return value + 1;
+}
+
+// Reads the `metrics` object of a site manifest into a caller-owned config.
+// A missing / non-object node leaves the documented defaults in place (in
+// particular `enabled` stays false). Paths are capped at 128 characters and
+// must be relative and traversal-free; max_paths is clamped to [1, 1024];
+// an unrecognized format falls back to "text".
+public void configureMetricsInto(metricConfig cfg, configNode node) {
+    // The configured ceiling is read once, up front, and reused by the clamp.
+    int ceiling = maxPathLimit();
+    cfg.enabled = false;
+    cfg.path = "health/metrics";
+    cfg.format = "text";
+    cfg.maxPaths = 64;
+    cfg.perPath = false;
+    if (node.kind != "object") { return; }
+
+    cfg.enabled = node.field("enabled").boolValue(false);
+
+    string path = node.field("path").stringValue();
+    if (path.length > 0 && safeConfiguredPath(path)) {
+        string candidate = metricsNormalizedPath(metricsBounded(path, metricsPathChars()));
+        if (candidate.length > 0) { cfg.path = candidate; }
+    }
+
+    string requestedFormat = node.field("format").stringValue();
+    if (requestedFormat == "json" || requestedFormat == "JSON") {
+        cfg.format = "json";
+    }
+
+    int limit = node.field("max_paths").intValue(64);
+    if (limit < 1) { limit = 1; }
+    if (limit > ceiling) { limit = ceiling; }
+    cfg.maxPaths = limit;
+
+    cfg.perPath = node.field("per_path").boolValue(false);
+}
+
+// True only when metrics are enabled and the cleaned request path is the
+// configured one. Leading slashes and a query suffix are ignored on both
+// sides; the empty path never matches.
+public bool isMetricsPath(metricConfig cfg, string cleanPath) {
+    if (!cfg.enabled) { return false; }
+    string path = metricsNormalizedPath(cleanPath);
+    if (path.length == 0) { return false; }
+    return path == metricsNormalizedPath(cfg.path);
+}
+
+// The normalized configured path, without a leading slash.
+public string metricPath(metricConfig cfg) {
+    return cfg.path;
+}
+
+// Called once per non-metrics request by dispatch, at the very end of
+// `handle`. The caller passes the status returned by `routeRequest` and the
+// elapsed milliseconds from the same two clock readings used by tracing.
+// `wasRateLimited` is true only for a 429 the limiter produced.
+public void recordInto(metricStore store, metricConfig cfg, string cleanPath, int status,
+                       float64 durationMs, bool wasRateLimited) {
+    // Bound first; the per-path array is never allowed to grow past it.
+    int ceiling = maxPathLimit();
+    if (!cfg.enabled) { return; }
+
+    store.total = bump(store.total);
+    if (status >= 200 && status < 300) { store.status2xx = bump(store.status2xx); }
+    else if (status >= 300 && status < 400) { store.status3xx = bump(store.status3xx); }
+    else if (status >= 400 && status < 500) { store.status4xx = bump(store.status4xx); }
+    else if (status >= 500 && status < 600) { store.status5xx = bump(store.status5xx); }
+    if (wasRateLimited) { store.rateLimited = bump(store.rateLimited); }
+
+    float64 elapsed = durationMs;
+    if (elapsed < 0.0) { elapsed = 0.0; }
+    if (elapsed > (float64)maxSampleMs()) { elapsed = (float64)maxSampleMs(); }
+    store.totalMs += elapsed;
+    store.requestSamples = bump(store.requestSamples);
+
+    if (!cfg.perPath) { return; }
+
+    string path = metricsNormalizedPath(cleanPath);
+    if (path.length == 0) { path = "/"; }
+    path = metricsBounded(path, metricsPathChars());
+
+    int limit = cfg.maxPaths;
+    if (limit < 1) { limit = 1; }
+    if (limit > ceiling) { limit = ceiling; }
+
+    int idx = store.findPath(path);
+    if (idx < 0) {
+        if (store.paths.length >= limit) { return; }
+        store.paths.push(path);
+        store.counts.push(0);
+        store.sums.push(0.0);
+        store.samples.push(0);
+        idx = store.paths.length - 1;
+    }
+    store.counts[idx] = bump(store.counts[idx]);
+    store.sums[idx] += elapsed;
+    store.samples[idx] = bump(store.samples[idx]);
+}
+
+// Caller-owned copy of the process-wide counters, for rendering.
+public void snapshotInto(metricSnapshot snap, metricStore store) {
+    snap.total = store.total;
+    snap.status2xx = store.status2xx;
+    snap.status3xx = store.status3xx;
+    snap.status4xx = store.status4xx;
+    snap.status5xx = store.status5xx;
+    snap.rateLimited = store.rateLimited;
+    snap.totalMs = store.totalMs;
+    snap.samples = store.requestSamples;
+}
+
+// Test hook: a fresh, empty store without replacing the caller-owned instance.
+public void reset(metricStore store) {
+    store.total = 0;
+    store.status2xx = 0;
+    store.status3xx = 0;
+    store.status4xx = 0;
+    store.status5xx = 0;
+    store.rateLimited = 0;
+    store.totalMs = 0.0;
+    store.requestSamples = 0;
+    store.paths = [];
+    store.counts = [];
+    store.sums = [];
+    store.samples = [];
+}
+
+// Two decimal places, truncated, without a fixed-point int cast (so a long
+// running total cannot overflow). Tiny values render as 0.00 rather than an
+// exponent the scraper would have to parse.
+private string formatMs(float64 value) {
+    if (value < 0.01) { return "0.00"; }
+    string raw = (string)value;
+    int dot = -1;
+    for (int i = 0; i < raw.length; i++) {
+        if (raw[i] == '.') { dot = i; break; }
+        if (raw[i] == 'e' || raw[i] == 'E') { return "0.00"; }
+    }
+    string whole = raw;
+    string frac = "";
+    if (dot >= 0) {
+        whole = raw.substr(0, dot);
+        frac = raw.substr(dot + 1);
+    }
+    if (frac.length == 0) { frac = "00"; }
+    else if (frac.length == 1) { frac = frac + "0"; }
+    if (frac.length > 2) { frac = frac.substr(0, 2); }
+    return whole + "." + frac;
+}
+
+// A per-path key is one space-delimited line in text form: no control
+// characters, quotes or backslashes can break the shape.
+private string textSafe(string path) {
+    string safe = metricsBounded(path, metricsPathChars());
+    string result = "";
+    for (int i = 0; i < safe.length; i++) {
+        char c = safe[i];
+        if ((int)c < 33 || (int)c == 127 || c == '"' || c == '\\') { result += "?"; }
+        else { result += (string)c; }
+    }
+    if (result.length == 0) { return "?"; }
+    return result;
+}
+
+// JSON string content: quotes and backslashes escaped, controls replaced.
+private string jsonSafe(string path) {
+    string safe = metricsBounded(path, metricsPathChars());
+    string result = "";
+    for (int i = 0; i < safe.length; i++) {
+        char c = safe[i];
+        if (c == '"') { result += "\\\""; }
+        else if (c == '\\') { result += "\\\\"; }
+        else if ((int)c < 32 || (int)c == 127) { result += "?"; }
+        else { result += (string)c; }
+    }
+    return result;
+}
+
+private string addTextLine(string body, string line) {
+    if (body.length + line.length + 1 > metricsBodyChars()) { return body; }
+    return body + line + "\n";
+}
+
+private int addJsonField(string[] fields, int size, string name, string value) {
+    string piece = "\"" + name + "\":" + value;
+    if (size + piece.length + 1 > metricsBodyChars()) { return size; }
+    fields.push(piece);
+    return size + piece.length + 1;
+}
+
+// Fixed text or flat-JSON body. The nine keys and their order never change;
+// per-path fields are appended only when `per_path` is on. The body is kept
+// strictly under 8 KiB by the metricsBounded appends above.
+public string renderMetrics(metricConfig cfg, metricSnapshot snap, metricStore store) {
+    float64 average = 0.0;
+    if (snap.samples > 0) { average = snap.totalMs / (float64)snap.samples; }
+
+    if (cfg.format == "json") {
+        string[] fields = [];
+        int size = 2;
+        size = addJsonField(fields, size, "requests_total", (string)snap.total);
+        size = addJsonField(fields, size, "requests_2xx", (string)snap.status2xx);
+        size = addJsonField(fields, size, "requests_3xx", (string)snap.status3xx);
+        size = addJsonField(fields, size, "requests_4xx", (string)snap.status4xx);
+        size = addJsonField(fields, size, "requests_5xx", (string)snap.status5xx);
+        size = addJsonField(fields, size, "rate_limited", (string)snap.rateLimited);
+        size = addJsonField(fields, size, "duration_ms_total", formatMs(snap.totalMs));
+        size = addJsonField(fields, size, "duration_ms_avg", formatMs(average));
+        size = addJsonField(fields, size, "samples", (string)snap.samples);
+        if (cfg.perPath) {
+            int n = store.paths.length;
+            if (store.counts.length < n) { n = store.counts.length; }
+            if (store.sums.length < n) { n = store.sums.length; }
+            if (store.samples.length < n) { n = store.samples.length; }
+            for (int i = 0; i < n; i++) {
+                string safe = jsonSafe(store.paths[i]);
+                size = addJsonField(fields, size, "path:" + safe + ":requests",
+                                    (string)store.counts[i]);
+                size = addJsonField(fields, size, "path:" + safe + ":duration_ms_total",
+                                    formatMs(store.sums[i]));
+                size = addJsonField(fields, size, "path:" + safe + ":samples",
+                                    (string)store.samples[i]);
+            }
+        }
+        return "{" + fields.join(",") + "}";
+    }
+
+    string body = "";
+    body = addTextLine(body, "requests_total " + (string)snap.total);
+    body = addTextLine(body, "requests_2xx " + (string)snap.status2xx);
+    body = addTextLine(body, "requests_3xx " + (string)snap.status3xx);
+    body = addTextLine(body, "requests_4xx " + (string)snap.status4xx);
+    body = addTextLine(body, "requests_5xx " + (string)snap.status5xx);
+    body = addTextLine(body, "rate_limited " + (string)snap.rateLimited);
+    body = addTextLine(body, "duration_ms_total " + formatMs(snap.totalMs));
+    body = addTextLine(body, "duration_ms_avg " + formatMs(average));
+    body = addTextLine(body, "samples " + (string)snap.samples);
+    if (cfg.perPath) {
+        int n = store.paths.length;
+        if (store.counts.length < n) { n = store.counts.length; }
+        if (store.sums.length < n) { n = store.sums.length; }
+        if (store.samples.length < n) { n = store.samples.length; }
+        for (int i = 0; i < n; i++) {
+            body = addTextLine(body, "path " + textSafe(store.paths[i])
+                + " requests " + (string)store.counts[i]
+                + " duration_ms_total " + formatMs(store.sums[i])
+                + " samples " + (string)store.samples[i]);
+        }
+    }
+    return body;
+}

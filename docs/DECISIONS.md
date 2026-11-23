@@ -17,7 +17,8 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §11 — error handling | **Safe static bodies plus site-configured pages, with a bounded 5xx body hook.** `error_pages` maps a code string to a bounded file read at config time; missing files fall back to a fixed safe body. `error_route` is an optional handler path used only for the 5xx dispatch emits today (`501`), interpreted against a probe response so only its body is reused. No JSON error shape, content negotiation, exception catcher or core std change. | `src/errors.sr` → `reasonPhrase`/`errorBody`/`loadPageInto`/`bodyFor`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `handle`/`sendServerError` |
 | §7 / §11 — `rate_limit` | **A fixed window in the server, keyed by a bounded client string, enforced before routing.** The site manifest carries `enabled`, `window_ms`, `max` and `key_header`; `siteConfig` holds the parsed policy, and `dispatch` owns one in-memory counter store per process. Keys, window, request count and key length are silently clamped. Excess requests get `429` with `Retry-After` and the configured or safe error body. In-memory and per-process — no distributed store, no token bucket, no sliding window, no quotas. | `src/ratelimit.sr` → `configureRateLimitInto`/`allowInto`/`clientKey`/`activeKeys`/`countFor`/`retryAfterSeconds`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle` |
 | §11 — request ids | **A server-owned correlation id on every response and one bounded access line per request.** The site manifest carries `enabled`, `header`, `accept_incoming`, `log_file` and `log_enabled`; a safe inbound header is adopted only when opted in, otherwise 16 one-byte draws give a 32-hex id. `dispatch` begins the record before preflight/rate limiting and finishes exactly once through a private `routeRequest` status return, so `204`/`403`/`429`/`404`/`405`/`501`/handler answers all log with the same id. Std `log.sr`/`time.sr` are the model; their overwriting `toFile` is not used. No handler-facing `request.id()`, no id in error bodies, no spans or downstream propagation. | `src/tracing.sr` → `configureInto`/`beginInto`/`finishInto`/`headerName`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle`/`routeRequest` |
-| §11 — health checks | **Two server-owned probes, answered before rate limiting and routing.** The site manifest carries a `health` object with `enabled`, `live_path`, `ready_path`, `live_body`, `ready_body`, `ready_status` and `ready`; `src/health.sr` parses it once into `siteConfig.health` and exposes only primitive/caller-owned helpers. Liveness is always 200; readiness is 200 while ready and the configured `ready_status` (503 by convention) when not. `dispatch` answers after security headers and request id but before the counter store, so probes are never rate-limited while still carrying the standard headers, `Cache-Control: no-store`, a `Content-Type` chosen from the body, and one access line. `session.begin` still runs first, so a first-visit probe may carry a `Set-Cookie`. No dependency checks, metrics, TLS or client dialect. | `src/health.sr` → `configureHealthInto`/`isHealthPath`/`healthBody`/`healthStatus`/`isReady`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`routeRequest`/`answerHealth` |
+| §11 — health checks | **Two server-owned probes, answered before rate limiting and routing.** The site manifest carries a `health` object with `enabled`, `live_path`, `ready_path`, `live_body`, `ready_body`, `ready_status` and `ready`; `src/health.sr` parses it once into `siteConfig.health` and exposes only primitive/caller-owned helpers. Liveness is always 200; readiness is 200 while ready and the configured `ready_status` (503 by convention) when not. `dispatch` answers after security headers and request id but before the counter store, so probes are never rate-limited while still carrying the standard headers, `Cache-Control: no-store`, a `Content-Type` chosen from the body, and one access line. `session.begin` still runs first, so a first-visit probe may carry a `Set-Cookie`. No dependency checks, metrics endpoint, TLS or client dialect. | `src/health.sr` → `configureHealthInto`/`isHealthPath`/`healthBody`/`healthStatus`/`isReady`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`routeRequest`/`answerHealth` |
+| §11 — metrics | **A fixed set of server-owned counters on a configured path, answered before rate limiting and never counting itself.** The site manifest carries a `metrics` object with `enabled`, `path`, `format` (`text`/`json`), `max_paths` and `per_path`; `src/metrics.sr` parses it once into `siteConfig.metrics` and exposes only primitive/caller-owned helpers. `dispatch` owns the one in-memory store, answers the path itself with security headers, request id, `Cache-Control: no-store` and a bounded fixed-format body, and records every other request exactly once at the end of `handle`. Scrapes are exempt from rate limiting and from the counters; health probes and preflights are counted. Counters are per process and reset on restart — no histograms, percentiles, Prometheus format, disk store, threads or distributed aggregation. | `src/metrics.sr` → `configureMetricsInto`/`isMetricsPath`/`metricPath`/`recordInto`/`snapshotInto`/`reset`/`renderMetrics`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle`/`routeRequest`/`answerMetrics` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier and TLS are **not** part of this slice, and only the
@@ -48,8 +49,11 @@ flag only**: HSTS is emitted when it is present, but there is no TLS listener,
 certificate load or handshake. Health checks are now implemented too: two
 server-owned probes answered before rate limiting and routing, with security
 headers, a request id, a no-store cache policy and one access line each; they
-are deliberately not rate-limited. Metrics, JSON error bodies, quotas,
-distributed tracing and the client dialect are still out of scope.
+are deliberately not rate-limited. Metrics are now implemented too: a bounded
+set of in-process counters and timings on a configured path, with the same
+headers and request id, exempt from rate limiting and from their own counters.
+JSON error bodies, quotas, distributed tracing and the client dialect are still
+out of scope.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -100,8 +104,8 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, and the new `tests11.srp` holds the health checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all eleven manifests, including the
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, and the new `tests12.srp` holds the metrics checks. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all twelve manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -190,6 +194,26 @@ These are not owner decisions; they are facts a reader needs to know.
   security/request-id headers and before the rate-limit counter store, so they
   get the standard headers and an access line without consuming an allowance.
   `session.begin` still runs first and may emit a `Set-Cookie` on a first visit.
+- **Metrics cross no module boundary badly.** `src/metrics.sr` exports only
+  `configureMetricsInto`, `isMetricsPath`, `metricPath`, `recordInto`,
+  `snapshotInto`, `reset` and `renderMetrics`, each taking a primitive or a
+  caller-owned `metricConfig`/`metricSnapshot`/`metricStore`. `dispatch` owns
+  one policy and one counter store as module singletons, copies both into
+  locals before every cross-module call, and adopts the updated store back with
+  a same-module call. The four parallel per-path arrays are deep-copied by
+  `adopt`, bounded by `max_paths` (≤1024), and the body is bounded to <8 KiB.
+  `routeRequest` marks a caller-owned hit flag when it answers a scrape, so
+  `handle` records every other request exactly once and never the scrape; both
+  consecutive live scrapes report identical totals. Health probes and
+  preflights are real requests and are counted. The store is in memory per
+  process — no disk, no shared state, no locks or background writers.
+- **Private helpers collide too.** `maxBodyChars()` in the new metrics module
+  silently rebound the same-named 1024-character helper in `health.sr` on the
+  self-host compiler, truncating health bodies at 8000 instead of 1024 and
+  failing an existing health test. All new private helper names in `metrics.sr`
+  are prefixed (`metricsPathChars`, `metricsBodyChars`, `metricsBounded`,
+  `metricsNormalizedPath`); the unique-name rule applies to private functions
+  as well as exports, even when every call site is qualified.
 - **The id header is set before routing, not only at finish.** `response.send()`
   serializes immediately, so a CORS preflight that answers `204`/`403` would
   miss a header added afterwards. `handle` sets the configured header right

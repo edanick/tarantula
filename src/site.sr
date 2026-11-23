@@ -3,6 +3,7 @@ import * from errors;
 import * from health;
 import * from ratelimit;
 import * from tracing;
+import * from metrics;
 
 mod export site;
 
@@ -128,6 +129,11 @@ class siteConfig {
     // No live state lives in this config — the probes are pure answers.
     public healthConfig health;
 
+    // Metrics (SPEC §11). Parsed once here from the `metrics` object; the live
+    // counter store stays in dispatch and is in memory for this process only.
+    // This is only the policy (enabled, path, format, bounds, per_path).
+    public metricConfig metrics;
+
     construct {
         this.file = "";
         this.root = "";
@@ -152,6 +158,7 @@ class siteConfig {
         this.rateLimit = new rateLimitConfig();
         this.trace = new traceConfig();
         this.health = new healthConfig();
+        this.metrics = new metricConfig();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -182,6 +189,7 @@ class siteConfig {
         this.rateLimit.adopt(other.rateLimit);
         this.trace.adopt(other.trace);
         this.health.adopt(other.health);
+        this.metrics.adopt(other.metrics);
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -335,6 +343,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     ratelimit.configureRateLimitInto(cfg.rateLimit, doc.field("rate_limit"));
     tracing.configureInto(cfg.trace, doc.field("request_id"));
     health.configureHealthInto(cfg.health, doc.field("health"));
+    metrics.configureMetricsInto(cfg.metrics, doc.field("metrics"));
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);
