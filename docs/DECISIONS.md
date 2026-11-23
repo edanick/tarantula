@@ -12,6 +12,8 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §16.2 — where the dialect front-end lives | **A — Tarantula owns the front-end.** It lowers dialect source to ordinary Silver; none of the core compilers change. | `src/dialect.sr` → `lowerStateInto` |
 | §15 / §8 — handler invocation | **A bounded interpreter owned by Tarantula.** A matched `logic` route is lowered by `dialect.lowerStateInto`, cached under `<exe dir>/cache/<domain>/server/` with FNV-1 + size invalidation, and interpreted with a documented statement subset. No bytecode format, no full Silver compiler, no core-compiler change. | `src/handler.sr` → `loadInto`/`executeInto`; `src/dispatch.sr` → `handle` |
 | §4.2 / §11 — request values | **One primitive-in/primitive-out helper module plus value expressions in the existing interpreter.** `src/request.sr` owns percent-decoding and the shared pair scanner; `request.query`, `request.form` and `request.header` are values in the already-supported statements, not new statement forms. Multipart, JSON bodies and string concatenation stay out of scope. | `src/request.sr`; `src/handler.sr` → `executeInto`; `src/dispatch.sr` |
+| §7 / §11 — `cors` | **A site-level exact allow-list, answered before routing.** `cors` lives in the site manifest with `origins`, `methods`, `headers` and `credentials`; no key means no CORS headers (never `*`). An `OPTIONS` with `Origin` and `Access-Control-Request-Method` is short-circuited by the server (`204`/`403`). Per-route policy is deliberately not added. | `src/site.sr` → `readCors`; `src/security.sr` → `handlePreflightInto`/`applyInto`; `src/dispatch.sr` → `handle` |
+| §7 / §12 — `security_headers` | **A fixed default set plus config overrides, applied to every response.** CSP, `X-Content-Type-Options`, framing and referrer policy are always emitted; a configured key replaces the default of that name and extra keys are added. HSTS is emitted only when a `tls` object is present. TLS termination itself is still out of scope. | `src/site.sr` → `readSecurityHeaders`; `src/security.sr` → `applyInto`; `src/dispatch.sr` → `handle` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier, TLS, and the rest of the features in §11 are
@@ -27,7 +29,12 @@ backed by `src/request.sr` and by the std `http_server.requestHeader` accessor.
 A full expression evaluator (including string concatenation), exception
 handling in handlers, JSON bodies, multipart uploads and a bytecode tier remain
 deliberately unimplemented; the exact executed subset is listed in
-[a handler file](<server/01. a handler file.md>).
+[a handler file](<server/01. a handler file.md>). Security response headers and
+CORS are now implemented as described above, including the preflight
+short-circuit. The `tls` key remains a **configuration flag only**: HSTS is
+emitted when it is present, but there is no TLS listener, certificate load or
+handshake. Rate limiting, request ids, metrics and the client dialect are still
+out of scope.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -76,11 +83,24 @@ These are not owner decisions; they are facts a reader needs to know.
   first declaration. Unsupported `state` lines are copied through unchanged.
 - **Test binaries are one per concern.** `tests4.srp` holds the state runtime
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
-  checks and `tests6.srp` holds the request-value checks, so that the module
-  set stays small; the first three manifests are unchanged. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all five manifests, including the
+  checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
+  the security/CORS checks, so that the module set stays small; the first
+  three manifests are unchanged. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all seven manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
+- **Security and CORS cross no module boundary badly.** `security.sr` exports
+  only `applyInto` and `handlePreflightInto`, each taking a caller-owned
+  `response` and `siteConfig` plus primitive strings. `dispatch.handle` copies
+  its module singleton into a local before the call. The preflight check runs
+  before routing, and the response still carries the security headers because
+  `handlePreflightInto` calls `applyInto` internally before writing a status.
+- **Header name casing and the `403` reason phrase are std facts.** The std
+  headermap lowercases a name on storage and capitalizes only its first letter
+  on serialize, so the raw response spells `Content-security-policy`. The std
+  `response.status(n)` knows only 404/500/405/301, so a refused preflight is
+  rendered as `403 OK`. Neither core module is modified; HTTP names are
+  case-insensitive and the numeric status is correct.
 - **Module globals are read-only.** A primitive counter cannot be assigned to
   a global; `src/handler.sr` keeps its unsupported-line counter in a global
   *instance* and mutates it through a method (the `session.sr`/`http_server.sr`

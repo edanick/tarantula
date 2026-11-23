@@ -1,0 +1,123 @@
+import * from http_server;
+import * from site;
+
+mod export security;
+
+// Security response headers and CORS (SPEC §7, §11, §12).
+//
+// One home for both rules. The caller owns every instance: `applyInto` and
+// `handlePreflightInto` take a response and a siteConfig that were made by the
+// caller (dispatch copies its module singleton into a local first). Nothing
+// here reads a module-global array and nothing returns a class across a module
+// boundary — both are bootstrap-compiler landmines documented in
+// docs/DECISIONS.md.
+//
+// Every export takes primitives or caller-owned instances. Function names are
+// unique across the whole project (a same-name same-arity export in another
+// module collides in dispatch even when qualified).
+//
+// Header names are passed through to `response.header` exactly as configured.
+// Note that the std headermap lowercases a name on storage and re-capitalizes
+// only its first letter on serialize, so the rendered spelling is
+// "Content-security-policy" for "Content-Security-Policy". HTTP header names
+// are case-insensitive; the configured spelling still decides which default
+// an override replaces (the comparison here is case-insensitive too).
+
+private bool sameHeaderName(string left, string right) {
+    return left.toLower() == right.toLower();
+}
+
+private int overrideIndex(siteConfig cfg, string name) {
+    if (cfg.securityHeaderNames.length != cfg.securityHeaderValues.length) { return -1; }
+    for (int i = 0; i < cfg.securityHeaderNames.length; i++) {
+        if (sameHeaderName(cfg.securityHeaderNames[i], name)) { return i; }
+    }
+    return -1;
+}
+
+// Exact string equality — a lookalike such as "https://a.com.evil.com" must
+// never be accepted for "https://a.com". No wildcard, no suffix match.
+private bool corsAllows(siteConfig cfg, string origin) {
+    if (!cfg.corsEnabled) { return false; }
+    if (origin.length == 0) { return false; }
+    for (int i = 0; i < cfg.corsOrigins.length; i++) {
+        if (cfg.corsOrigins[i] == origin) { return true; }
+    }
+    return false;
+}
+
+// A CORS answer depends on the request's Origin, so caches must vary on it.
+private void emitCorsAllow(response res, siteConfig cfg, string origin) {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Vary", "Origin");
+    if (cfg.corsCredentials) { res.header("Access-Control-Allow-Credentials", "true"); }
+}
+
+private string corsMethodsText(siteConfig cfg) {
+    if (cfg.corsMethods.length > 0) { return cfg.corsMethods.join(", "); }
+    return "GET, POST, HEAD";
+}
+
+private string corsHeadersText(siteConfig cfg) {
+    if (cfg.corsHeaders.length > 0) { return cfg.corsHeaders.join(", "); }
+    return "Content-Type";
+}
+
+// Defaults first, then configured overrides. `headermap.set` replaces every
+// entry of the same lowered name, so a configured key replaces the default
+// and an unknown key is simply added. The HSTS line is gated on the `tls`
+// object in the site manifest. HTTPS/TLS termination is NOT implemented in
+// this slice: the object is only a configuration flag, so the header is
+// emitted when TLS is configured but no TLS listener or handshake exists.
+private void emitDefaults(response res, siteConfig cfg) {
+    string[] names = ["Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"];
+    string[] values = ["default-src 'self'", "nosniff", "DENY", "no-referrer"];
+    if (cfg.tlsConfigured) {
+        names.push("Strict-Transport-Security");
+        values.push("max-age=31536000; includeSubDomains");
+    }
+    for (int i = 0; i < names.length; i++) {
+        if (overrideIndex(cfg, names[i]) >= 0) { continue; }
+        res.header(names[i], values[i]);
+    }
+    if (cfg.securityHeaderNames.length == cfg.securityHeaderValues.length) {
+        for (int i = 0; i < cfg.securityHeaderNames.length; i++) {
+            res.header(cfg.securityHeaderNames[i], cfg.securityHeaderValues[i]);
+        }
+    }
+}
+
+// Applies the security headers to every normal response and, when the site
+// opts in and the Origin is on the exact allow-list, the normal-request CORS
+// headers. No `cors` key means no CORS headers at all — never a `*`.
+public void applyInto(response res, siteConfig cfg, string origin) {
+    emitDefaults(res, cfg);
+    if (corsAllows(cfg, origin)) { emitCorsAllow(res, cfg, origin); }
+}
+
+// A preflight is an OPTIONS request that carries an Access-Control-Request-
+// Method header AND an Origin. It short-circuits routing in the caller.
+// Returns true when this function answered the request. A preflight response
+// gets the usual security headers too: applyInto is called here before the
+// status and body are written.
+//
+// Pre-existing core limitation: std `response.status(n)` only knows the reason
+// phrases for 404/500/405/301, so the 403 below renders as "403 OK".
+public bool handlePreflightInto(response res, siteConfig cfg, string method, string origin, string requestedMethod) {
+    if (method.toUpper() != "OPTIONS") { return false; }
+    if (requestedMethod.length == 0) { return false; }
+    if (origin.length == 0) { return false; }
+
+    applyInto(res, cfg, origin);
+
+    if (!corsAllows(cfg, origin)) {
+        res.status(403);
+        res.send("");
+        return true;
+    }
+    res.status(204);
+    res.header("Access-Control-Allow-Methods", corsMethodsText(cfg));
+    res.header("Access-Control-Allow-Headers", corsHeadersText(cfg));
+    res.send("");
+    return true;
+}

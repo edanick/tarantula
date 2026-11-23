@@ -87,6 +87,19 @@ class siteConfig {
     public bool ranges;
     public routeConfig[] routes;
 
+    // Security response headers and CORS. Everything is a typed parallel
+    // array or a bool: no `object` locals, no nullable fields. The names in
+    // `securityHeaderNames` are emitted as configured by src/security.sr and
+    // replace a default of the same (case-insensitive) name.
+    public string[] securityHeaderNames;
+    public string[] securityHeaderValues;
+    public string[] corsOrigins;
+    public string[] corsMethods;
+    public string[] corsHeaders;
+    public bool corsCredentials;
+    public bool corsEnabled;
+    public bool tlsConfigured;
+
     construct {
         this.file = "";
         this.root = "";
@@ -98,6 +111,14 @@ class siteConfig {
         this.etag = true;
         this.ranges = true;
         this.routes = [];
+        this.securityHeaderNames = [];
+        this.securityHeaderValues = [];
+        this.corsOrigins = [];
+        this.corsMethods = [];
+        this.corsHeaders = [];
+        this.corsCredentials = false;
+        this.corsEnabled = false;
+        this.tlsConfigured = false;
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -115,6 +136,14 @@ class siteConfig {
         this.etag = other.etag;
         this.ranges = other.ranges;
         this.routes = other.routes;
+        this.securityHeaderNames = other.securityHeaderNames;
+        this.securityHeaderValues = other.securityHeaderValues;
+        this.corsOrigins = other.corsOrigins;
+        this.corsMethods = other.corsMethods;
+        this.corsHeaders = other.corsHeaders;
+        this.corsCredentials = other.corsCredentials;
+        this.corsEnabled = other.corsEnabled;
+        this.tlsConfigured = other.tlsConfigured;
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -162,6 +191,79 @@ public string publicPath(siteConfig cfg) {
     return resolvePath(cfg, cfg.publicDir);
 }
 
+// Portable span [start, endExclusive): single-argument tail plus a
+// substr(0, count) prefix. The two-argument forms disagree across compilers.
+private string sliceSpan(string text, int start, int endExclusive) {
+    string tail = text.substr(start);
+    return tail.substr(0, endExclusive - start);
+}
+
+private bool isCorsSeparator(char c) {
+    return c == ',' || c == '|';
+}
+
+private void addCorsItem(string[] target, string raw, int maxItems, int maxChars, bool upper) {
+    if (target.length >= maxItems) { return; }
+    string item = raw.trim();
+    if (upper) { item = item.toUpper(); }
+    if (item.length == 0 || item.length > maxChars) { return; }
+    target.push(item);
+}
+
+// A CORS list is either a JSON-style array or a packed string separated by
+// commas or pipes. Both are bounded: at most maxItems entries, 256 characters
+// each, and at most 2048 input characters for a packed string.
+private void readCorsList(string[] target, configNode node, int maxItems, bool upper) {
+    if (node.kind == "array") {
+        int count = node.vals.length;
+        if (count > maxItems) { count = maxItems; }
+        for (int i = 0; i < count; i++) {
+            addCorsItem(target, node.vals[i].stringValue(), maxItems, 256, upper);
+        }
+        return;
+    }
+    if (node.kind != "string") { return; }
+    string packed = node.stringValue();
+    int limit = packed.length;
+    if (limit > 2048) { limit = 2048; }
+    int start = 0;
+    for (int i = 0; i <= limit; i++) {
+        if (target.length >= maxItems) { return; }
+        if (i == limit) {
+            addCorsItem(target, sliceSpan(packed, start, i), maxItems, 256, upper);
+            return;
+        }
+        if (isCorsSeparator(packed[i])) {
+            addCorsItem(target, sliceSpan(packed, start, i), maxItems, 256, upper);
+            start = i + 1;
+        }
+    }
+}
+
+private void readSecurityHeaders(siteConfig cfg, configNode node) {
+    if (node.kind != "object") { return; }
+    int count = node.keys.length;
+    if (count > 32) { count = 32; }
+    if (node.vals.length < count) { count = node.vals.length; }
+    for (int i = 0; i < count; i++) {
+        string name = node.keys[i];
+        string value = node.vals[i].stringValue();
+        if (name.length == 0 || name.length > 256) { continue; }
+        if (value.length > 4096) { continue; }
+        cfg.securityHeaderNames.push(name);
+        cfg.securityHeaderValues.push(value);
+    }
+}
+
+private void readCors(siteConfig cfg, configNode node) {
+    if (node.kind != "object") { return; }
+    cfg.corsEnabled = true;
+    readCorsList(cfg.corsOrigins, node.field("origins"), 64, false);
+    readCorsList(cfg.corsMethods, node.field("methods"), 16, true);
+    readCorsList(cfg.corsHeaders, node.field("headers"), 32, false);
+    cfg.corsCredentials = node.field("credentials").boolValue(false);
+}
+
 // Fills a caller-owned instance. The bootstrap compiler mis-indexes fields on
 // a class returned by a cross-module free function, so production code uses
 // this form; `read` remains as a convenience for tests and probing.
@@ -179,6 +281,13 @@ public void readInto(siteConfig cfg, string manifestFile) {
     cfg.autoServeEml = doc.field("auto_serve_eml").boolValue(true);
     cfg.etag = doc.field("etag").boolValue(true);
     cfg.ranges = doc.field("ranges").boolValue(true);
+
+    // Security and CORS are opt-in configuration; absent keys leave the
+    // parallel arrays empty. `tls` is a flag only: HSTS is emitted when the
+    // object is present, but this slice starts no TLS listener.
+    cfg.tlsConfigured = doc.field("tls").kind == "object";
+    readSecurityHeaders(cfg, doc.field("security_headers"));
+    readCors(cfg, doc.field("cors"));
 
     configNode[] entries = doc.field("routes").vals;
     for (int i = 0; i < entries.length; i++) {

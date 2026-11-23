@@ -5,6 +5,7 @@ import * from router;
 import * from assets;
 import * from session;
 import * from handler;
+import * from security;
 
 mod export dispatch;
 
@@ -84,6 +85,23 @@ public void handle(request req, response res) {
     localSite.adopt(currentSite);
     cacheStore localCache = new cacheStore();
     localCache.adopt(currentCache);
+
+    // CORS preflight is checked before routing and before any static file:
+    // an allowed origin gets a 204 with the allow headers, a disallowed one a
+    // 403, and no handler or asset resolution runs either way. The Origin and
+    // preflight method come from the in-flight request through the supported
+    // std accessor (the same one session.begin uses).
+    string origin = http_server.requestHeader("Origin");
+    string requestedMethod = http_server.requestHeader("Access-Control-Request-Method");
+    if (security.handlePreflightInto(res, localSite, method, origin, requestedMethod)) {
+        return;
+    }
+
+    // Every normal response — 200, 304, 404, 405, 501 — carries the default
+    // security headers and any configured overrides. Header order in the
+    // serialized response does not matter; they only have to be on `res`
+    // before the first status/send call.
+    security.applyInto(res, localSite, origin);
 
     routeMatch routeFound = new routeMatch();
     router.matchRouteInto(localSite.routes, rawPath, method, routeFound);

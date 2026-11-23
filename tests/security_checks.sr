@@ -1,0 +1,193 @@
+import * from fs;
+import * from site;
+import * from security;
+import * from http_server;
+
+// Security headers, header overrides, exact-origin CORS and the preflight
+// short-circuit. A separate binary (tests7.srp) keeps the module set small:
+// the bootstrap compiler faults at startup when every concern is linked into
+// one executable.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+// The std headermap stores names lowercased and re-capitalizes only the first
+// letter on serialize, so compare case-insensitively (HTTP names are
+// case-insensitive). The values are compared the same way, which is harmless
+// for these fixed test strings.
+private bool hasHeader(response res, string text) {
+    string rendered = res.render("").toLower();
+    return rendered.contains(text.toLower());
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+public void checkSecurityDefaults() {
+    fs.createDir("tests/output");
+    siteConfig plain = new siteConfig();
+    response res = new response(-1);
+    security.applyInto(res, plain, "");
+
+    expect(hasHeader(res, "Content-Security-Policy: default-src 'self'"), 400);
+    expect(hasHeader(res, "X-Content-Type-Options: nosniff"), 401);
+    expect(hasHeader(res, "X-Frame-Options: DENY"), 402);
+    expect(hasHeader(res, "Referrer-Policy: no-referrer"), 403);
+    // No `tls` object: no HSTS.
+    expect(!hasHeader(res, "Strict-Transport-Security"), 404);
+    // No `cors` object: not a single CORS header, and never a `*`.
+    expect(!hasHeader(res, "Access-Control-"), 405);
+    expect(!hasHeader(res, "Vary: Origin"), 406);
+    printline("security default header checks ok");
+}
+
+public void checkHeaderOverridesAndTls() {
+    siteConfig tlsCfg = new siteConfig();
+    site.readInto(tlsCfg, configFile("security_tls.cfg",
+        "{ domain: \"tls.example\", tls: { certificate: \"certs/local.crt\", key: \"certs/local.key\" } }"));
+    response tlsRes = new response(-1);
+    security.applyInto(tlsRes, tlsCfg, "");
+    expect(hasHeader(tlsRes, "Strict-Transport-Security: max-age=31536000; includeSubDomains"), 410);
+
+    siteConfig overCfg = new siteConfig();
+    site.readInto(overCfg, configFile("security_overrides.cfg",
+        "{ security_headers: { \"Content-Security-Policy\": \"default-src 'self'; script-src 'self'\", "
+        + "\"X-Frame-Options\": \"SAMEORIGIN\", \"X-Extra\": \"extra-value\" } }"));
+    expect(overCfg.securityHeaderNames.length == 3, 411);
+    response over = new response(-1);
+    security.applyInto(over, overCfg, "");
+
+    // The configured key replaces the whole default value; the old default
+    // is gone as a complete header line (its prefix still occurs in the new
+    // value, so the trailing CRLF is part of the assertion).
+    expect(hasHeader(over, "Content-Security-Policy: default-src 'self'; script-src 'self'"), 412);
+    expect(!hasHeader(over, "Content-Security-Policy: default-src 'self'\r\n"), 413);
+    expect(hasHeader(over, "X-Frame-Options: SAMEORIGIN"), 414);
+    expect(!hasHeader(over, "X-Frame-Options: DENY"), 415);
+    expect(hasHeader(over, "X-Extra: extra-value"), 416);
+    // A key that was not overridden keeps its default.
+    expect(hasHeader(over, "X-Content-Type-Options: nosniff"), 417);
+    expect(!hasHeader(over, "Strict-Transport-Security"), 418);
+    printline("security override and TLS gate checks ok");
+}
+
+public void checkCorsRules() {
+    siteConfig plain = new siteConfig();
+    siteConfig corsCfg = new siteConfig();
+    site.readInto(corsCfg, configFile("security_cors.cfg",
+        "{ cors: { origins: [\"https://a.com\"], methods: [\"GET\", \"POST\"], "
+        + "headers: [\"Content-Type\", \"X-Trace\"], credentials: true } }"));
+    expect(corsCfg.corsEnabled, 420);
+    expect(corsCfg.corsCredentials, 421);
+    expect(corsCfg.corsOrigins.length == 1, 422);
+    expect(corsCfg.corsOrigins[0] == "https://a.com", 423);
+    expect(!corsCfg.tlsConfigured, 424);
+
+    // adopt() is what dispatch uses to copy its module singleton; verify the
+    // new fields survive that copy.
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(corsCfg);
+    expect(adopted.corsEnabled && adopted.corsCredentials, 425);
+    expect(adopted.corsOrigins.length == 1 && adopted.corsHeaders.length == 2, 426);
+
+    response ok = new response(-1);
+    security.applyInto(ok, corsCfg, "https://a.com");
+    expect(hasHeader(ok, "Access-Control-Allow-Origin: https://a.com"), 427);
+    expect(hasHeader(ok, "Vary: Origin"), 428);
+    expect(hasHeader(ok, "Access-Control-Allow-Credentials: true"), 429);
+    // CORS answers are not method/header lists on an ordinary request.
+    expect(!hasHeader(ok, "Access-Control-Allow-Methods"), 430);
+
+    response lookalike = new response(-1);
+    security.applyInto(lookalike, corsCfg, "https://a.com.evil.com");
+    expect(!hasHeader(lookalike, "Access-Control-Allow-Origin"), 431);
+    expect(!hasHeader(lookalike, "Vary: Origin"), 432);
+    expect(!hasHeader(lookalike, "Access-Control-Allow-Credentials"), 433);
+
+    response none = new response(-1);
+    security.applyInto(none, corsCfg, "");
+    expect(!hasHeader(none, "Access-Control-Allow-Origin"), 434);
+
+    response unconfigured = new response(-1);
+    security.applyInto(unconfigured, plain, "https://a.com");
+    expect(!hasHeader(unconfigured, "Access-Control-"), 435);
+    expect(!hasHeader(unconfigured, "Vary: Origin"), 436);
+
+    // A packed string is accepted for methods/headers: comma or pipe
+    // separated, uppercased for methods.
+    siteConfig packedCfg = new siteConfig();
+    site.readInto(packedCfg, configFile("security_cors_packed.cfg",
+        "{ cors: { origins: \"https://b.com\", methods: \"get,post|HEAD\", "
+        + "headers: \"Content-Type|X-Trace\", credentials: false } }"));
+    expect(packedCfg.corsOrigins.length == 1 && packedCfg.corsOrigins[0] == "https://b.com", 437);
+    expect(packedCfg.corsMethods.length == 3, 438);
+    expect(packedCfg.corsMethods[0] == "GET" && packedCfg.corsMethods[1] == "POST", 439);
+    expect(packedCfg.corsMethods[2] == "HEAD", 440);
+    expect(packedCfg.corsHeaders.length == 2, 441);
+    expect(!packedCfg.corsCredentials, 442);
+    printline("security CORS matching checks ok");
+}
+
+public void checkPreflightRules() {
+    siteConfig corsCfg = new siteConfig();
+    site.readInto(corsCfg, configFile("security_preflight.cfg",
+        "{ cors: { origins: [\"https://a.com\"], methods: [\"GET\", \"POST\"], "
+        + "headers: [\"Content-Type\", \"X-Trace\"], credentials: true } }"));
+
+    // An OPTIONS with a preflight method AND an allowed Origin is answered
+    // before routing; the body is empty.
+    response allowed = new response(-1);
+    expect(security.handlePreflightInto(allowed, corsCfg, "OPTIONS", "https://a.com", "POST"), 450);
+    string allowedText = allowed.render("");
+    expect(allowedText.contains("204"), 451);
+    expect(hasHeader(allowed, "Access-Control-Allow-Origin: https://a.com"), 452);
+    expect(hasHeader(allowed, "Vary: Origin"), 453);
+    expect(hasHeader(allowed, "Access-Control-Allow-Credentials: true"), 454);
+    expect(hasHeader(allowed, "Access-Control-Allow-Methods: GET, POST"), 455);
+    expect(hasHeader(allowed, "Access-Control-Allow-Headers: Content-Type, X-Trace"), 456);
+    expect(!allowedText.contains("Forbidden"), 457);
+    // Preflights carry the security headers too, and HSTS is still gated.
+    expect(hasHeader(allowed, "X-Frame-Options: DENY"), 458);
+    expect(!hasHeader(allowed, "Strict-Transport-Security"), 459);
+
+    // A lookalike origin is refused, with no CORS headers at all.
+    response refused = new response(-1);
+    expect(security.handlePreflightInto(refused, corsCfg, "OPTIONS", "https://a.com.evil.com", "POST"), 460);
+    expect(refused.render("").contains("403"), 461);
+    expect(!hasHeader(refused, "Access-Control-Allow-Origin"), 462);
+    expect(!hasHeader(refused, "Access-Control-Allow-Methods"), 463);
+    expect(!hasHeader(refused, "Vary: Origin"), 464);
+
+    // Not a preflight: no answer, so dispatch keeps routing. A plain OPTIONS
+    // or an OPTIONS without an Origin is not a CORS preflight either.
+    response ordinary = new response(-1);
+    expect(!security.handlePreflightInto(ordinary, corsCfg, "GET", "https://a.com", "POST"), 465);
+    expect(ordinary.render("").contains("200"), 466);
+    response noMethod = new response(-1);
+    expect(!security.handlePreflightInto(noMethod, corsCfg, "OPTIONS", "https://a.com", ""), 467);
+    response noOrigin = new response(-1);
+    expect(!security.handlePreflightInto(noOrigin, corsCfg, "OPTIONS", "", "POST"), 468);
+
+    // Defaults for omitted `methods` and `headers`.
+    siteConfig minimalCfg = new siteConfig();
+    site.readInto(minimalCfg, configFile("security_cors_minimal.cfg",
+        "{ cors: { origins: [\"https://a.com\"] } }"));
+    response minimal = new response(-1);
+    security.handlePreflightInto(minimal, minimalCfg, "OPTIONS", "https://a.com", "GET");
+    expect(hasHeader(minimal, "Access-Control-Allow-Methods: GET, POST, HEAD"), 469);
+    expect(hasHeader(minimal, "Access-Control-Allow-Headers: Content-Type"), 470);
+    expect(!hasHeader(minimal, "Access-Control-Allow-Credentials"), 471);
+
+    // With no `cors` key a cross-origin preflight is still refused — there is
+    // no implicit `*` allow-list.
+    siteConfig plain = new siteConfig();
+    response closed = new response(-1);
+    expect(security.handlePreflightInto(closed, plain, "OPTIONS", "https://a.com", "GET"), 472);
+    expect(closed.render("").contains("403"), 473);
+    expect(!hasHeader(closed, "Access-Control-"), 474);
+    printline("security preflight checks ok");
+}

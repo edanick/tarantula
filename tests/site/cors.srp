@@ -1,0 +1,28 @@
+{
+    name: "tarantula_cors_smoke",
+    domain: "localhost",
+    port: 18086,
+    public: "public",
+    auto_serve_eml: true,
+    routes: [
+        {
+            path: "echo",
+            type: "GET",
+            logic: "echo.sr"
+        }
+    ],
+    cors: {
+        origins: ["https://a.com"],
+        methods: ["GET", "POST"],
+        headers: ["Content-Type", "X-Trace"],
+        credentials: true
+    },
+    security_headers: {
+        "X-Frame-Options": "SAMEORIGIN"
+    },
+    tls: {
+        certificate: "certs/local.crt",
+        key: "certs/local.key"
+    },
+    output: "cors_smoke.exe"
+}

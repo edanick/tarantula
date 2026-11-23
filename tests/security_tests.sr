@@ -1,0 +1,12 @@
+import * from security_checks;
+
+// Security/CORS checks live in their own binary; the bootstrap compiler
+// faults on the larger module set when every check is linked into one
+// executable.
+void main() {
+    security_checks.checkSecurityDefaults();
+    security_checks.checkHeaderOverridesAndTls();
+    security_checks.checkCorsRules();
+    security_checks.checkPreflightRules();
+    printline("all security checks passed");
+}

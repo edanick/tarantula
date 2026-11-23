@@ -20,3 +20,4 @@ tests/output/handler_*.sr
 tests/output/handler_*.lowered
 tests/output/handler_*.record
 tests/output/request_*.sr
+tests/output/security_*.cfg
