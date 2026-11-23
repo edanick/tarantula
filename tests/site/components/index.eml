@@ -1,0 +1,11 @@
+page {
+    head {
+        title { Component Smoke }
+    }
+    body {
+        h1 { Component smoke page }
+        component export site_widget (logic = "client/widget.sr") {
+            div ( id = "widget") { Widget markup inline }
+        }
+    }
+}

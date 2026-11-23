@@ -22,6 +22,7 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §7 / §11 — `ranges` | **One `bytes=` range per request, answered by the server for static files only.** The `ranges` site key defaults to `true`; `site.sr` parses and adopts it. In `dispatch.sendAsset` a matching `If-None-Match` still answers `304` first, then a valid range answers `206` with `Content-Range` and `Accept-Ranges: bytes`, an impossible range answers `416` with `bytes */<total>` and the safe error body, and a malformed or multi-range header is ignored so the full `200` is served. The body is a clamped span of the body string the server holds; the header is capped at 256 characters and every number at 2147483647. No multipart bodies, TLS, handler ranges or client dialect. | `src/ranges.sr` → `parseRangeInto`/`isUnsatisfiable`/`rangeStatus`/`contentRange`/`sliceBody`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `sendAsset` |
 | §11 — `compression` | **Server-owned gzip on static responses, sent through a binary-safe byte path.** The site manifest carries `compression: { enabled, min_bytes, level, types }`; absent means off. `site.sr` parses and adopts it as `siteConfig.compression`; `dispatch.sendAsset` checks `If-None-Match` (304) and `Range` (206/416) **before** compression, so only a `200` static body can be gzipped. The decision needs a configured mime prefix, a body at least `min_bytes`, `Accept-Encoding` with the gzip token (≤512 chars, `gzip;q=0` rejects), and bounded config values (min_bytes ≤1 MiB, level 0..9, ≤32 types). Because a Silver string cannot carry NUL bytes, the gzip `byte[]` is appended to the latin1-encoded rendered header block and written with `net.sendBytesRaw(http_server.currentSocket(), bytes)`; `Content-Length` is rewritten to the compressed length, and `Content-Encoding: gzip` plus `Vary: Accept-Encoding` are added. No deflate variant, no q-value sorting, no compression of errors/partials/handler bodies. | `src/response_compression.sr` → `configureCompressionInto`/`shouldCompress`/`compressedBody`/`encodedLength`/`sendGzipBody`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `sendAsset` |
 
+| §4.4 / §13 / 15 step 6 — components | **Auto-discovered component logic joins the one client bundle.** `src/eml_markup.sr` already inlines a component's markup into the HTML and collects its `logic` value; `src/components.sr` scans the site root's `.eml` files once at startup, deduplicates logic paths (first occurrence wins, pages visited in sorted filename order) and hands them to `client.buildBundleExtraInto` as extra sources appended after `client.sources`. Unsafe (`..`, absolute, drive, long) paths are refused; bounds are 256 entries, 256 KiB per page, 512 components, 128 chars per path. Names are derived from the logic stem because `emlResult` carries paths only. The optional `components` block can disable or cap discovery; the bundle is byte-identical when no components exist. No properties, typed slots, events, shadow DOM, tree shaking, source maps or file watching. | `src/components.sr` - `configureComponentsInto`/`discoverInto`/`componentLogicPaths`/`componentCount`; `src/client.sr` - `buildBundleExtraInto`; `src/site.sr` - `readInto`/`adopt`; `src/dispatch.sr` - `configure` |
 | 4.3 / 13 / 15 step 5 - client dialect | **Proposal A - Tarantula owns a bounded Silver -> JavaScript front-end; the separate `transpiler/` project is untouched.** A `client` site block lists at most 32 relative `.sr` sources plus `bundle_path` and `minify`. `src/client.sr` translates an exact line subset (module/import skips, typed functions, literal declarations/assignments, `++`, `+= <integer>`, `return;`, `printline`, `if`/`else`/`}`, and `document.getById("<id>").text = <value>;`); every other line is skipped and counted, never silently miscompiled. Sources are cached by FNV-1 + size, concatenated in config order with one `\n`, minified outside string literals only, and built once at startup. `dispatch` serves the in-memory result at `bundle_path` with `application/javascript`, an FNV-1 `ETag`, `Cache-Control: public, max-age=0`, `If-None-Match`/`304`, the normal headers/request id/logging, and **no rate limiting**. No file watching, no graph/tree shaking, no source maps, no classes, loops, closures or expression evaluator. | `src/client.sr` - `configureClientInto`/`buildBundleInto`/`bundleContentType`/`bundleEtag`; `src/site.sr` - `readInto`/`adopt`; `src/dispatch.sr` - `configure`/`routeRequest`/`answerBundle` |
 The rest of §16 stays open and unimplemented. In particular: the bytecode tier
 and TLS are **not** part of this slice, and only the
@@ -89,7 +90,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The fifteen test binaries pin their own order; see the comment in
+  sets. The sixteen test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -117,9 +118,10 @@ These are not owner decisions; they are facts a reader needs to know.
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
   three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, `tests12.srp` holds the metrics checks, `tests13.srp` holds the byte-range checks, `tests14.srp` holds the compression checks and `tests15.srp` holds the client-dialect checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all fifteen manifests, including the
+  modules from a `tests/` entry (it fails on all sixteen manifests, including the
   pre-existing three), so these suites are compiled and run with the
-  self-hosted compiler only. The server itself builds with both.
+  self-hosted compiler only. The server itself builds with both. `tests16.srp`
+  holds the component registry/discovery and extra-source checks.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
   only `applyInto` and `handlePreflightInto`, each taking a caller-owned
   `response` and `siteConfig` plus primitive strings. `dispatch.handle` copies
@@ -273,3 +275,30 @@ These are not owner decisions; they are facts a reader needs to know.
   `clientSourcePathValid` and `clientJoin` are unique project-wide, because the
   self-host compiler treats private names as global (the `maxBodyChars()`
   collision documented above). No `transpiler/` source was touched.
+- **Component discovery crosses no module boundary badly.** `site.sr` keeps the
+  optional `components` object as a raw `configNode` (it does NOT import
+  `components.sr`, which would pull the EML modules into every test binary);
+  `dispatch.configure` passes that node and a caller-owned `componentRegistry`
+  into `components.configureComponentsInto`/`discoverInto` and copies the
+  returned `string[]` of logic paths straight into `client.buildBundleExtraInto`.
+  `componentRegistry.adopt` deep-copies the three parallel arrays. No
+  module-global instance is passed into a cross-module call, and the bundle
+  result is adopted back through a same-module method.
+- **Component helpers are prefixed too.** `emlcompJoin`, `emlcompPathValid`,
+  `emlcompNameFromLogic`, `emlcompCompare`, `emlcompSort`, `emlcompAdd` and
+  `emlcompContains` (the last lives in `client.sr`) are unique project-wide for
+  the same private-names-are-global reason. `componentDef`/`componentRegistry`
+  are the caller-owned data shapes; `emlResult.components` is read only from a
+  freshly compiled local, as `assets.servePage` already does.
+- **`def` is a reserved word on the self-host compiler.** A local named `def`
+  makes the statement-leading type name look like an unknown keyword
+  (`unknown keyword "componentDef"`, even though the class name is fine).
+  Component locals use `item`. `shared` is also a keyword; the comparator's
+  overlap length is `emlcompShared`.
+- **Discovery order is sorted, not filesystem order.** `fs.listDir` returns
+  enumeration order, which is not stable, so `.eml` page names are sorted with
+  a character-code comparator before compiling. The first occurrence of a logic
+  path wins; the resulting bundle is byte-identical across runs. Configured
+  sources are deliberately NOT deduplicated — only extras are — so
+  `buildBundleInto` (which calls the new function with an empty array) keeps
+  its exact old output.

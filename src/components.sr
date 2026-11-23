@@ -1,0 +1,230 @@
+import * from fs;
+import * from config;
+import * from eml_markup;
+
+mod export components;
+
+// EML components: a bounded registry plus automatic discovery of component
+// logic from the site's `.eml` pages (SPEC 4.4, 13, 15 step 6).
+//
+// The markup side already lives in `eml_markup`: a `component export <name>
+// (logic = "<file>.sr") { ... }` contributes its children inline to the HTML
+// and its `logic` value to `emlResult.components`. This module only owns the
+// behaviour side: it scans the site ROOT's `.eml` files once at startup,
+// collects each distinct logic path and hands those paths to the client
+// bundler as EXTRA sources (after the configured ones).
+//
+// Bounds: <=256 directory entries, <=128 chars per entry name and logic path,
+// <=64 chars per derived name, <=256 KiB per `.eml` file, <=512 components.
+// Every helper is prefixed `component`/`emlcomp` because private names are
+// GLOBAL on the self-host compiler and silently override same-named helpers
+// in other modules.
+
+class componentDef {
+    public string name;
+    public string logicPath;
+    public string emlSource;
+
+    construct {
+        this.name = "";
+        this.logicPath = "";
+        this.emlSource = "";
+    }
+
+    public void adopt(componentDef other) {
+        this.name = other.name;
+        this.logicPath = other.logicPath;
+        this.emlSource = other.emlSource;
+    }
+}
+
+class componentRegistry {
+    // Policy (from the optional `components` site block).
+    public bool enabled;
+    public bool autoDiscover;
+    public int maxComponents;
+
+    // Discovery result: caller-owned parallel arrays, first occurrence wins.
+    public string[] names;
+    public string[] logicPaths;
+    public string[] sources;
+
+    construct {
+        this.enabled = true;
+        this.autoDiscover = true;
+        this.maxComponents = 64;
+        this.names = [];
+        this.logicPaths = [];
+        this.sources = [];
+    }
+
+    public void adopt(componentRegistry other) {
+        this.enabled = other.enabled;
+        this.autoDiscover = other.autoDiscover;
+        this.maxComponents = other.maxComponents;
+        this.names = [];
+        this.logicPaths = [];
+        this.sources = [];
+        int limit = other.logicPaths.length;
+        if (limit > 512) { limit = 512; }
+        if (other.names.length < limit) { limit = other.names.length; }
+        if (other.sources.length < limit) { limit = other.sources.length; }
+        for (int i = 0; i < limit; i++) {
+            this.names.push(other.names[i]);
+            this.logicPaths.push(other.logicPaths[i]);
+            this.sources.push(other.sources[i]);
+        }
+    }
+}
+
+// ---- bounded string helpers -----------------------------------------------
+
+private string emlcompJoin(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+private bool emlcompPathValid(string path) {
+    if (path.length == 0 || path.length > 128) { return false; }
+    if (path[0] == '/' || path[0] == '\\') { return false; }
+    if (path.indexOf("..") >= 0) { return false; }
+    if (path.indexOf(":") >= 0) { return false; }
+    for (int i = 0; i < path.length; i++) {
+        if ((int)path[i] < 32) { return false; }
+    }
+    return true;
+}
+
+// emlResult carries logic paths only, not component names. Derive a stable
+// display name from the logic file's stem: "client/widget.sr" -> "widget".
+private string emlcompNameFromLogic(string path) {
+    int start = 0;
+    for (int i = 0; i < path.length; i++) {
+        if (path[i] == '/' || path[i] == '\\') { start = i + 1; }
+    }
+    string stem = path.substr(start);
+    if (stem.endsWith(".sr")) { stem = stem.substr(0, stem.length - 3); }
+    stem = stem.trim();
+    if (stem.length == 0) { stem = "component"; }
+    if (stem.length > 64) { stem = stem.substr(0, 64); }
+    return stem;
+}
+
+// Case-sensitive lexicographic order. Silver has no string '<' operator that
+// behaves the same on both compilers, so compare character codes directly.
+private int emlcompCompare(string left, string right) {
+    int emlcompShared = left.length;
+    if (right.length < emlcompShared) { emlcompShared = right.length; }
+    for (int i = 0; i < emlcompShared; i++) {
+        int emlcompA = (int)left[i];
+        int emlcompB = (int)right[i];
+        if (emlcompA < emlcompB) { return -1; }
+        if (emlcompA > emlcompB) { return 1; }
+    }
+    if (left.length < right.length) { return -1; }
+    if (left.length > right.length) { return 1; }
+    return 0;
+}
+
+private void emlcompSort(string[] items) {
+    for (int i = 1; i < items.length; i++) {
+        string key = items[i];
+        int j = i - 1;
+        while (j >= 0 && emlcompCompare(items[j], key) > 0) {
+            items[j + 1] = items[j];
+            j--;
+        }
+        items[j + 1] = key;
+    }
+}
+
+private void emlcompAdd(componentRegistry reg, componentDef item) {
+    if (item.logicPath.length == 0) { return; }
+    if (reg.logicPaths.length >= reg.maxComponents) { return; }
+    for (int i = 0; i < reg.logicPaths.length; i++) {
+        if (reg.logicPaths[i] == item.logicPath) { return; }
+    }
+    reg.names.push(item.name);
+    reg.logicPaths.push(item.logicPath);
+    reg.sources.push(item.emlSource);
+}
+
+// ---- configuration --------------------------------------------------------
+
+// `enabled` defaults to true because dispatch only calls discovery when the
+// client bundle itself is enabled. A `components` object can turn discovery
+// off on its own; it cannot turn the bundle on.
+public void configureComponentsInto(componentRegistry reg, configNode node) {
+    reg.enabled = true;
+    reg.autoDiscover = true;
+    reg.maxComponents = 64;
+    if (node.kind != "object") { return; }
+    reg.enabled = node.field("enabled").boolValue(true);
+    reg.autoDiscover = node.field("auto_discover").boolValue(true);
+    int limit = node.field("max_components").intValue(64);
+    if (limit < 1) { limit = 1; }
+    if (limit > 512) { limit = 512; }
+    reg.maxComponents = limit;
+}
+
+// ---- discovery ------------------------------------------------------------
+
+public void discoverInto(componentRegistry reg, string siteRoot, int maxComponents) {
+    int cap = maxComponents;
+    if (cap < 0) { cap = 0; }
+    if (cap > 512) { cap = 512; }
+    reg.maxComponents = cap;
+    if (cap == 0 || siteRoot.length == 0) { return; }
+
+    string[] entries = fs.listDir(siteRoot);
+    int count = entries.length;
+    if (count > 256) { count = 256; }
+    string[] emlFiles = [];
+    for (int i = 0; i < count; i++) {
+        string name = entries[i];
+        if (name.length == 0 || name.length > 128) { continue; }
+        if (!name.endsWith(".eml")) { continue; }
+        string full = emlcompJoin(siteRoot, name);
+        if (!fs.exists(full)) { continue; }
+        if (fs.isDir(full)) { continue; }
+        int size = fs.getSize(full);
+        if (size < 0 || size > 262144) { continue; }
+        emlFiles.push(name);
+    }
+    // Filesystem enumeration order is not stable; sort so discovery (and the
+    // resulting bundle) is deterministic and "first occurrence wins" is fixed.
+    emlcompSort(emlFiles);
+
+    for (int i = 0; i < emlFiles.length; i++) {
+        string name = emlFiles[i];
+        string full = emlcompJoin(siteRoot, name);
+        emlResult compiled = eml_markup.compileFile(full);
+        string[] logics = compiled.components;
+        for (int j = 0; j < logics.length; j++) {
+            string logic = logics[j].trim();
+            if (!emlcompPathValid(logic)) { continue; }
+            componentDef item = new componentDef();
+            item.name = emlcompNameFromLogic(logic);
+            item.logicPath = logic;
+            item.emlSource = full;
+            emlcompAdd(reg, item);
+        }
+    }
+}
+
+// ---- primitive / caller-owned exports -------------------------------------
+
+public string[] componentLogicPaths(componentRegistry reg) {
+    string[] result = [];
+    for (int i = 0; i < reg.logicPaths.length; i++) {
+        result.push(reg.logicPaths[i]);
+    }
+    return result;
+}
+
+public int componentCount(componentRegistry reg) {
+    return reg.logicPaths.length;
+}

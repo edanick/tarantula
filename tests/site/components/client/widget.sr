@@ -1,0 +1,7 @@
+mod export widget;
+
+public void widgetInit() {
+    int amount = 9;
+    document.getById("widget").text = "widget ready";
+    return;
+}

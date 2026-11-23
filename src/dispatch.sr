@@ -16,6 +16,7 @@ import * from ranges;
 import * from encoding;
 import * from response_compression;
 import * from client;
+import * from components;
 
 mod export dispatch;
 
@@ -120,16 +121,29 @@ public void configure(string manifestFile) {
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
     currentCache.adopt(loadedCache);
 
-    // Build the client bundle once, in config order, from the FNV-1+size
-    // cached translation. Copy the parsed client policy into a caller-owned
-    // local (never pass a module singleton across a boundary), then copy the
-    // built result back into this module's own holder with a same-module adopt.
-    if (loadedSite.client.enabled && loadedSite.client.sources.length > 0) {
+    // Build the client bundle once, in config order, from the FNV-1+size cache.
+    // Component logic discovered from the site's `.eml` pages is appended after
+    // the configured sources; with no components the bundle is byte-identical
+    // to the original build. No module singleton crosses a boundary.
+    if (loadedSite.client.enabled) {
         clientConfig clientCfg = new clientConfig();
         clientCfg.adopt(loadedSite.client);
         bundleResult built = new bundleResult();
-        client.buildBundleInto(built, clientCfg, loadedSite.root, loadedCache);
-        currentBundle.adopt(built);
+
+        componentRegistry discovered = new componentRegistry();
+        components.configureComponentsInto(discovered, loadedSite.componentsNode);
+        if (discovered.enabled && discovered.autoDiscover) {
+            components.discoverInto(discovered, loadedSite.root, discovered.maxComponents);
+            string[] extras = components.componentLogicPaths(discovered);
+            if (clientCfg.sources.length > 0 || extras.length > 0) {
+                client.buildBundleExtraInto(built, clientCfg, extras,
+                    loadedSite.root, loadedCache);
+                currentBundle.adopt(built);
+            }
+        } else if (clientCfg.sources.length > 0) {
+            client.buildBundleInto(built, clientCfg, loadedSite.root, loadedCache);
+            currentBundle.adopt(built);
+        }
     }
 
     // Preload the first logic route so a cold request does not have to lower

@@ -148,6 +148,13 @@ class siteConfig {
     // and serves the cached in-memory result; there is no live file watching.
     public clientConfig client;
 
+    // Component discovery (SPEC 4.4, 13, 15 step 6). The optional `components`
+    // object is kept as a raw config node; dispatch parses it with
+    // components.configureComponentsInto. Keeping it here (instead of importing
+    // components.sr into site.sr) avoids pulling the EML modules into every
+    // test binary that reads a site manifest.
+    public configNode componentsNode;
+
     construct {
         this.file = "";
         this.root = "";
@@ -175,6 +182,7 @@ class siteConfig {
         this.metrics = new metricConfig();
         this.compression = new compressionConfig();
         this.client = new clientConfig();
+        this.componentsNode = new configNode();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -208,6 +216,7 @@ class siteConfig {
         this.metrics.adopt(other.metrics);
         this.compression.adopt(other.compression);
         this.client.adopt(other.client);
+        this.componentsNode = other.componentsNode;
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -364,6 +373,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     metrics.configureMetricsInto(cfg.metrics, doc.field("metrics"));
     response_compression.configureCompressionInto(cfg.compression, doc.field("compression"));
     client.configureClientInto(cfg.client, doc.field("client"));
+    cfg.componentsNode = doc.field("components");
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);

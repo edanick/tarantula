@@ -1,0 +1,7 @@
+mod export shared;
+
+public void sharedInit() {
+    int n = 1;
+    printline(n);
+    return;
+}

@@ -1,0 +1,7 @@
+mod export other;
+
+public void otherInit() {
+    int n = 2;
+    printline(n);
+    return;
+}

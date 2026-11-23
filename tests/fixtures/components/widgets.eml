@@ -1,0 +1,11 @@
+component export alpha (logic = "client/shared.sr") {
+    div ( id = "alpha") { Alpha markup }
+}
+
+component export beta (logic = "client/shared.sr") {
+    div ( id = "beta") { Beta markup }
+}
+
+component export gamma (logic = "client/other.sr") {
+    div ( id = "gamma") { Gamma markup }
+}

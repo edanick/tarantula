@@ -1,0 +1,190 @@
+import * from fs;
+import * from config;
+import * from cache;
+import * from client;
+import * from components;
+
+// Bounded component-registry checks. Fixtures live in
+// tests/fixtures/components/; every cache write goes to tests/output/.
+// A new binary (tests16.srp) keeps the module set small on the bootstrap
+// compiler. All helper names are prefixed `component` because private names
+// are global on the self-host compiler.
+
+private string fixtureRoot = "tests/fixtures/components";
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private cacheStore componentTestStore() {
+    cacheStore store = new cacheStore();
+    store.clientDir = "tests/output";
+    return store;
+}
+
+private void componentClearCacheFor(cacheStore store, string key) {
+    string artifact = store.artifactPath(store.clientDir, key);
+    string record = store.recordPath(store.clientDir, key);
+    string rejected = store.artifactPath(store.clientDir, key + ".rejected");
+    if (fs.exists(artifact)) { fs.delete(artifact); }
+    if (fs.exists(record)) { fs.delete(record); }
+    if (fs.exists(rejected)) { fs.delete(rejected); }
+}
+
+public void checkConfigDefaultsAndBounds() {
+    componentRegistry defaults = new componentRegistry();
+    components.configureComponentsInto(defaults, config.parseConfigText("{}"));
+    expect(defaults.enabled, 400);
+    expect(defaults.autoDiscover, 401);
+    expect(defaults.maxComponents == 64, 402);
+    expect(components.componentCount(defaults) == 0, 403);
+
+    componentRegistry tuned = new componentRegistry();
+    components.configureComponentsInto(tuned, config.parseConfigText(
+        "{ enabled: false, auto_discover: false, max_components: 999 }"));
+    expect(!tuned.enabled, 404);
+    expect(!tuned.autoDiscover, 405);
+    expect(tuned.maxComponents == 512, 406);
+
+    componentRegistry minimum = new componentRegistry();
+    components.configureComponentsInto(minimum,
+        config.parseConfigText("{ max_components: -5 }"));
+    expect(minimum.maxComponents == 1, 407);
+    printline("component config checks ok");
+}
+
+public void checkDiscoveryDedupeAndNames() {
+    componentRegistry reg = new componentRegistry();
+    components.configureComponentsInto(reg, config.parseConfigText("{}"));
+    components.discoverInto(reg, fixtureRoot, reg.maxComponents);
+
+    expect(components.componentCount(reg) == 2, 410);
+    string[] paths = components.componentLogicPaths(reg);
+    expect(paths.length == 2, 411);
+    expect(paths[0] == "client/shared.sr", 412);
+    expect(paths[1] == "client/other.sr", 413);
+    // emlResult carries logic paths only, so names come from the logic stem.
+    expect(reg.names[0] == "shared", 414);
+    expect(reg.names[1] == "other", 415);
+    expect(reg.sources[0].endsWith("widgets.eml"), 416);
+
+    componentRegistry copy = new componentRegistry();
+    copy.adopt(reg);
+    expect(components.componentCount(copy) == 2, 417);
+    string[] copyPaths = components.componentLogicPaths(copy);
+    expect(copyPaths[0] == "client/shared.sr", 418);
+
+    // A second scan of the same site must not duplicate anything.
+    components.discoverInto(reg, fixtureRoot, 64);
+    expect(components.componentCount(reg) == 2, 419);
+
+    // The caller's cap is enforced.
+    componentRegistry capped = new componentRegistry();
+    components.discoverInto(capped, fixtureRoot, 1);
+    expect(components.componentCount(capped) == 1, 420);
+    printline("component discovery checks ok");
+}
+
+public void checkUnsafeLogicRejection() {
+    componentRegistry reg = new componentRegistry();
+    components.discoverInto(reg, fixtureRoot, 64);
+    string[] paths = components.componentLogicPaths(reg);
+    for (int i = 0; i < paths.length; i++) {
+        expect(paths[i].indexOf("..") < 0, 430);
+        expect(paths[i].indexOf(":") < 0, 431);
+        expect(paths[i][0] != '/', 432);
+        expect(paths[i][0] != '\\', 433);
+    }
+    printline("component path safety checks ok");
+}
+
+public void checkExtraSourceOrderAndDedupe() {
+    cacheStore store = componentTestStore();
+    componentClearCacheFor(store, "client_entry.sr");
+    componentClearCacheFor(store, "client_shared.sr");
+    componentClearCacheFor(store, "client_other.sr");
+
+    clientConfig cfg = new clientConfig();
+    cfg.enabled = true;
+    cfg.minify = false;
+    cfg.sources.push("client/entry.sr");
+
+    componentRegistry reg = new componentRegistry();
+    components.discoverInto(reg, fixtureRoot, 64);
+    string[] extras = components.componentLogicPaths(reg);
+
+    bundleResult withExtras = new bundleResult();
+    client.buildBundleExtraInto(withExtras, cfg, extras, fixtureRoot, store);
+    expect(withExtras.javascript.contains("function entryInit()"), 440);
+    expect(withExtras.javascript.contains("function sharedInit()"), 441);
+    expect(withExtras.javascript.contains("function otherInit()"), 442);
+    int entryAt = withExtras.javascript.indexOf("function entryInit()");
+    int sharedAt = withExtras.javascript.indexOf("function sharedInit()");
+    int otherAt = withExtras.javascript.indexOf("function otherInit()");
+    expect(entryAt >= 0 && entryAt < sharedAt, 443);
+    expect(sharedAt < otherAt, 444);
+    expect(withExtras.sourcePaths.length == 3, 445);
+    expect(withExtras.rejectedLines == 0, 446);
+
+    // Deduped against both the configured list and earlier extras.
+    string[] repeated = [];
+    repeated.push("client/entry.sr");
+    repeated.push("client/shared.sr");
+    repeated.push("client/shared.sr");
+    bundleResult deduped = new bundleResult();
+    client.buildBundleExtraInto(deduped, cfg, repeated, fixtureRoot, store);
+    expect(deduped.sourcePaths.length == 2, 447);
+    expect(deduped.javascript.indexOf("function sharedInit()")
+           > deduped.javascript.indexOf("function entryInit()"), 448);
+
+    // With no extras the bundle is the plain config-order build.
+    string[] none = [];
+    bundleResult plain = new bundleResult();
+    client.buildBundleExtraInto(plain, cfg, none, fixtureRoot, store);
+    expect(plain.javascript.contains("function entryInit()"), 449);
+    expect(plain.javascript.indexOf("sharedInit") < 0, 450);
+    expect(plain.javascript.indexOf("otherInit") < 0, 451);
+    expect(plain.sourcePaths.length == 1, 452);
+
+    // The old entry point routes through the same implementation.
+    bundleResult legacy = new bundleResult();
+    client.buildBundleInto(legacy, cfg, fixtureRoot, store);
+    expect(legacy.javascript == plain.javascript, 453);
+    printline("component bundle checks ok");
+}
+
+public void checkDeterminism() {
+    cacheStore store = componentTestStore();
+    componentClearCacheFor(store, "client_entry.sr");
+    componentClearCacheFor(store, "client_shared.sr");
+    componentClearCacheFor(store, "client_other.sr");
+
+    clientConfig cfg = new clientConfig();
+    cfg.enabled = true;
+    cfg.minify = true;
+    cfg.sources.push("client/entry.sr");
+
+    componentRegistry reg = new componentRegistry();
+    components.discoverInto(reg, fixtureRoot, 64);
+    string[] extras = components.componentLogicPaths(reg);
+
+    bundleResult first = new bundleResult();
+    client.buildBundleExtraInto(first, cfg, extras, fixtureRoot, store);
+    componentClearCacheFor(store, "client_entry.sr");
+    componentClearCacheFor(store, "client_shared.sr");
+    componentClearCacheFor(store, "client_other.sr");
+    bundleResult second = new bundleResult();
+    client.buildBundleExtraInto(second, cfg, extras, fixtureRoot, store);
+    expect(first.javascript == second.javascript, 460);
+    expect(first.sourcePaths.length == second.sourcePaths.length, 461);
+    expect(client.bundleEtag(first) == client.bundleEtag(second), 462);
+
+    componentRegistry again = new componentRegistry();
+    components.discoverInto(again, fixtureRoot, 64);
+    string[] againPaths = components.componentLogicPaths(again);
+    expect(againPaths.length == extras.length, 463);
+    for (int i = 0; i < extras.length; i++) {
+        expect(extras[i] == againPaths[i], 464);
+    }
+    printline("component determinism checks ok");
+}

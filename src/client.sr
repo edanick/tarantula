@@ -467,19 +467,54 @@ private string clientJoin(string left, string right) {
     return left + "/" + right;
 }
 
+// Unique project-wide name (private names are global on the self-host
+// compiler). Used only to keep discovered component paths out of the tail.
+private bool emlcompContains(string[] paths, string wanted) {
+    for (int i = 0; i < paths.length; i++) {
+        if (paths[i] == wanted) { return true; }
+    }
+    return false;
+}
+
 public void buildBundleInto(bundleResult result, clientConfig cfg, string siteRoot,
                             cacheStore store) {
+    string[] none = [];
+    buildBundleExtraInto(result, cfg, none, siteRoot, store);
+}
+
+// Same as buildBundleInto, with `extraSources` appended AFTER the configured
+// sources. Extras are validated like any source, deduplicated against the
+// configured list and against each other, and bounded to 32 entries (64 total
+// with the configured list). Configured sources are deliberately NOT deduped:
+// that keeps buildBundleInto byte-identical when no extras are supplied.
+public void buildBundleExtraInto(bundleResult result, clientConfig cfg,
+                                 string[] extraSources, string siteRoot,
+                                 cacheStore store) {
     result.javascript = "";
     result.sourcePaths = [];
     result.rejectedLines = 0;
     if (!cfg.enabled) { return; }
 
+    string[] paths = [];
     int count = cfg.sources.length;
     if (count > 32) { count = 32; }
-    string[] pieces = [];
     for (int i = 0; i < count; i++) {
         string relative = cfg.sources[i];
         if (!clientSourcePathValid(relative)) { continue; }
+        paths.push(relative);
+    }
+    int extras = extraSources.length;
+    if (extras > 32) { extras = 32; }
+    for (int i = 0; i < extras; i++) {
+        string relative = extraSources[i];
+        if (!clientSourcePathValid(relative)) { continue; }
+        if (emlcompContains(paths, relative)) { continue; }
+        paths.push(relative);
+    }
+
+    string[] pieces = [];
+    for (int i = 0; i < paths.length; i++) {
+        string relative = paths[i];
         string fullPath = clientJoin(siteRoot, relative);
         string key = relative.replace("\\", "_").replace("/", "_");
         if (key.length > 200) { key = key.substr(0, 200); }

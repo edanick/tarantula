@@ -1,0 +1,11 @@
+component export escape (logic = "../outside.sr") {
+    div { Escape }
+}
+
+component export absolute (logic = "/etc/outside.sr") {
+    div { Absolute }
+}
+
+component export drive (logic = "C:\\outside.sr") {
+    div { Drive }
+}

@@ -1,0 +1,7 @@
+mod export entry;
+
+public void entryInit() {
+    int amount = 7;
+    printline(amount);
+    return;
+}

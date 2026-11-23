@@ -1,0 +1,21 @@
+{
+    name: "components_smoke",
+    domain: "localhost_components",
+    port: 18096,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    client: {
+        enabled: true,
+        bundle_path: "app.js",
+        sources: ["client/entry.sr"],
+        minify: true
+    },
+    components: {
+        enabled: true,
+        auto_discover: true,
+        max_components: 64
+    },
+    routes: [],
+    output: "components_smoke.exe"
+}
