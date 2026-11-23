@@ -44,24 +44,31 @@ public void checkDefaultsAndParsing() {
     // configureInto stores the header verbatim; clientKey does the trimming.
     expect(parsed.keyHeader == " X-Client ", 11);
 
-    // Silent clamps: 8192 ms window, 100000 requests, 128 header chars.
+    // A configured 60000 ms window survives parsing unchanged; only the
+    // request count and header length are clamped here.
     string longHeader = "";
     for (int i = 0; i < 200; i++) { longHeader += "x"; }
     config.parseConfigInto(node, "{ enabled: true, window_ms: 60000, max: 500000, "
         + "key_header: \"" + longHeader + "\" }");
-    rateLimitConfig clamped = new rateLimitConfig();
-    ratelimit.configureInto(clamped, node);
-    expect(clamped.windowMs == 8192, 12);
-    expect(clamped.maxRequests == 100000, 13);
-    expect(clamped.keyHeader.length == 128, 14);
+    rateLimitConfig parsedMinute = new rateLimitConfig();
+    ratelimit.configureInto(parsedMinute, node);
+    expect(parsedMinute.windowMs == 60000, 12);
+    expect(parsedMinute.maxRequests == 100000, 13);
+    expect(parsedMinute.keyHeader.length == 128, 14);
+
+    // The only window clamp is the 24-hour ceiling.
+    config.parseConfigInto(node, "{ window_ms: 90000000 }");
+    rateLimitConfig capped = new rateLimitConfig();
+    ratelimit.configureInto(capped, node);
+    expect(capped.windowMs == 86400000, 19);
 
     // Same-module adopt copies every field.
     rateLimitConfig adopted = new rateLimitConfig();
-    adopted.adopt(clamped);
-    expect(adopted.enabled == clamped.enabled, 15);
-    expect(adopted.windowMs == clamped.windowMs, 16);
-    expect(adopted.maxRequests == clamped.maxRequests, 17);
-    expect(adopted.keyHeader == clamped.keyHeader, 18);
+    adopted.adopt(parsedMinute);
+    expect(adopted.enabled == parsedMinute.enabled, 15);
+    expect(adopted.windowMs == parsedMinute.windowMs, 16);
+    expect(adopted.maxRequests == parsedMinute.maxRequests, 17);
+    expect(adopted.keyHeader == parsedMinute.keyHeader, 18);
     printline("rate limit config defaults and parsing ok");
 }
 
@@ -157,7 +164,9 @@ public void checkRetryHints() {
     expect(ratelimit.retryAfterSeconds(999) == 1, 72);
     expect(ratelimit.retryAfterSeconds(1000) == 1, 73);
     expect(ratelimit.retryAfterSeconds(1001) == 2, 74);
-    expect(ratelimit.retryAfterSeconds(8192) == 9, 75);
+    expect(ratelimit.retryAfterSeconds(1500) == 2, 75);
+    expect(ratelimit.retryAfterSeconds(60000) == 60, 76);
+    expect(ratelimit.retryAfterSeconds(86400000) == 86400, 77);
     printline("rate limit retry hints ok");
 }
 

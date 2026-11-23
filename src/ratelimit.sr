@@ -18,15 +18,18 @@ mod export ratelimit;
 // live store, copies it into a local with this module's `adopt`, and copies the
 // updated local back after a successful request.
 //
-// Bounds (silent clamps): 1024 keys, 8192 ms window, 100000 requests per
-// window, 128 characters per client key.
+// Bounds (silent clamps): 1024 keys, 86400000 ms window (24 hours), 100000
+// requests per window, 128 characters per client key.
 
 private int maxKeys() {
     return 1024;
 }
 
+// A full day is generous enough that a normal site configuration (a minute
+// or an hour) is never silently shortened, while still bounding the number
+// that can reach the float64 window arithmetic.
 private int maxWindowMs() {
-    return 8192;
+    return 86400000;
 }
 
 private int maxRequestsPerWindow() {
@@ -124,8 +127,8 @@ class rateState {
 
 // Reads the `rate_limit` object of a site manifest into a caller-owned config.
 // A missing / non-object node leaves the documented defaults in place. An
-// explicit window_ms is clamped to at most 8192 ms and max to at most 100000;
-// key_header is trimmed to at most 128 characters.
+// explicit window_ms is clamped to at most 86400000 ms (24 hours) and max to
+// at most 100000; key_header is trimmed to at most 128 characters.
 public void configureInto(rateLimitConfig cfg, configNode node) {
     cfg.enabled = false;
     cfg.windowMs = 60000;

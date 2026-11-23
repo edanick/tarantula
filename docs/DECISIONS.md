@@ -128,11 +128,12 @@ These are not owner decisions; they are facts a reader needs to know.
   the three parallel arrays so the local `dispatch` mutates is independent of
   its module singleton on either core compiler. The module clock is the
   `time.now()` value the caller passes in — there are no timers or threads.
-- **A configured `window_ms` is clamped to 8192 ms.** The constructor default
-  is 60000 ms and is kept when there is no `rate_limit` object, but any window
-  read from a config object is silently capped at 8192 ms (8.192 s), the
-  project's standard bounded-input size. `Retry-After` is the ceiling of that
-  clamped window in seconds, hence 9 for a configured 60000 ms. As with other
+- **A configured `window_ms` is used as written up to 24 hours.** The only cap
+  is 86400000 ms; a configured 60000 ms survives parsing unchanged, so
+  `Retry-After` is the ceiling of 60000/1000, i.e. 60. The other rate-limit
+  bounds are unchanged: 1024 keys, 100000 requests and 128-character keys.
+  An earlier 8192 ms cap silently shortened a configured minute to 8.192 s
+  (`Retry-After: 9`); it was removed in the follow-up commit. As with other
   statuses the core does not phrase, the wire line reads `429 OK`.
 - **Module globals are read-only.** A primitive counter cannot be assigned to
   a global; `src/handler.sr` keeps its unsupported-line counter in a global
