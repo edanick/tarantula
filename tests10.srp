@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_tracing",
+    entry: "tests/tracing_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/tracing_tests.exe"
+}

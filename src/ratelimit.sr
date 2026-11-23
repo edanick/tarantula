@@ -129,7 +129,7 @@ class rateState {
 // A missing / non-object node leaves the documented defaults in place. An
 // explicit window_ms is clamped to at most 86400000 ms (24 hours) and max to
 // at most 100000; key_header is trimmed to at most 128 characters.
-public void configureInto(rateLimitConfig cfg, configNode node) {
+public void configureRateLimitInto(rateLimitConfig cfg, configNode node) {
     cfg.enabled = false;
     cfg.windowMs = 60000;
     cfg.maxRequests = 60;

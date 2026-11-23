@@ -15,7 +15,8 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §7 / §11 — `cors` | **A site-level exact allow-list, answered before routing.** `cors` lives in the site manifest with `origins`, `methods`, `headers` and `credentials`; no key means no CORS headers (never `*`). An `OPTIONS` with `Origin` and `Access-Control-Request-Method` is short-circuited by the server (`204`/`403`). Per-route policy is deliberately not added. | `src/site.sr` → `readCors`; `src/security.sr` → `handlePreflightInto`/`applyInto`; `src/dispatch.sr` → `handle` |
 | §7 / §12 — `security_headers` | **A fixed default set plus config overrides, applied to every response.** CSP, `X-Content-Type-Options`, framing and referrer policy are always emitted; a configured key replaces the default of that name and extra keys are added. HSTS is emitted only when a `tls` object is present. TLS termination itself is still out of scope. | `src/site.sr` → `readSecurityHeaders`; `src/security.sr` → `applyInto`; `src/dispatch.sr` → `handle` |
 | §11 — error handling | **Safe static bodies plus site-configured pages, with a bounded 5xx body hook.** `error_pages` maps a code string to a bounded file read at config time; missing files fall back to a fixed safe body. `error_route` is an optional handler path used only for the 5xx dispatch emits today (`501`), interpreted against a probe response so only its body is reused. No JSON error shape, content negotiation, exception catcher or core std change. | `src/errors.sr` → `reasonPhrase`/`errorBody`/`loadPageInto`/`bodyFor`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `handle`/`sendServerError` |
-| §7 / §11 — `rate_limit` | **A fixed window in the server, keyed by a bounded client string, enforced before routing.** The site manifest carries `enabled`, `window_ms`, `max` and `key_header`; `siteConfig` holds the parsed policy, and `dispatch` owns one in-memory counter store per process. Keys, window, request count and key length are silently clamped. Excess requests get `429` with `Retry-After` and the configured or safe error body. In-memory and per-process — no distributed store, no token bucket, no sliding window, no quotas. | `src/ratelimit.sr` → `configureInto`/`allowInto`/`clientKey`/`activeKeys`/`countFor`/`retryAfterSeconds`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle` |
+| §7 / §11 — `rate_limit` | **A fixed window in the server, keyed by a bounded client string, enforced before routing.** The site manifest carries `enabled`, `window_ms`, `max` and `key_header`; `siteConfig` holds the parsed policy, and `dispatch` owns one in-memory counter store per process. Keys, window, request count and key length are silently clamped. Excess requests get `429` with `Retry-After` and the configured or safe error body. In-memory and per-process — no distributed store, no token bucket, no sliding window, no quotas. | `src/ratelimit.sr` → `configureRateLimitInto`/`allowInto`/`clientKey`/`activeKeys`/`countFor`/`retryAfterSeconds`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle` |
+| §11 — request ids | **A server-owned correlation id on every response and one bounded access line per request.** The site manifest carries `enabled`, `header`, `accept_incoming`, `log_file` and `log_enabled`; a safe inbound header is adopted only when opted in, otherwise 16 one-byte draws give a 32-hex id. `dispatch` begins the record before preflight/rate limiting and finishes exactly once through a private `routeRequest` status return, so `204`/`403`/`429`/`404`/`405`/`501`/handler answers all log with the same id. Std `log.sr`/`time.sr` are the model; their overwriting `toFile` is not used. No handler-facing `request.id()`, no id in error bodies, no spans or downstream propagation. | `src/tracing.sr` → `configureInto`/`beginInto`/`finishInto`/`headerName`; `src/site.sr` → `readInto`; `src/dispatch.sr` → `configure`/`handle`/`routeRequest` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier and TLS are **not** part of this slice, and only the
@@ -38,10 +39,13 @@ short-circuit. Error handling is now implemented as described above: safe
 default 4xx/5xx bodies, bounded site-configured error pages and a bounded 5xx
 body hook. Rate limiting is now implemented too: a bounded fixed-window
 counter store enforced before routing, with `429` and `Retry-After` on excess
-requests; its counters are in memory and per process only. The `tls` key
-remains a **configuration flag only**: HSTS is emitted when it is present, but
-there is no TLS listener, certificate load or handshake. Request ids, metrics,
-JSON error bodies, quotas and the client dialect are still out of scope.
+requests; its counters are in memory and per process only. Request ids are now
+implemented too: a generated or safely adopted 32-hex id on every response and
+one bounded `<id> <method> <path> <status> <durationMs>ms` line per request,
+on every exit path including preflights. The `tls` key remains a **configuration
+flag only**: HSTS is emitted when it is present, but there is no TLS listener,
+certificate load or handshake. Metrics, health checks, JSON error bodies,
+quotas, distributed tracing and the client dialect are still out of scope.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -65,7 +69,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The eight test binaries pin their own order; see the comment in
+  sets. The ten test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -92,8 +96,8 @@ These are not owner decisions; they are facts a reader needs to know.
   and lowering checks, `tests5.srp` holds the handler load/cache/interpret
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
-  three manifests are unchanged. `tests9.srp` holds the rate-limit checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all nine manifests, including the
+  three manifests are unchanged. `tests9.srp` holds the rate-limit checks and `tests10.srp` holds the tracing checks. The Rust bootstrap compiler currently cannot resolve project
+  modules from a `tests/` entry (it fails on all ten manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
@@ -160,3 +164,26 @@ These are not owner decisions; they are facts a reader needs to know.
   silently fail but lowering and interpretation still work, so the server
   answers correctly. The portable handler tests place their cache in the
   existing `tests/output/` directory.
+- **The rate-limit config function was renamed to free the shared name.**
+  `ratelimit.configureInto` became `ratelimit.configureRateLimitInto` so the new
+  `tracing.configureInto` is the only export with that name/arity in the
+  project. The unique-name rule above still applies: a same-name same-arity
+  export in two modules is unsafe even when both call sites are qualified.
+- **Tracing crosses no module boundary badly.** `src/tracing.sr` exports only
+  `configureInto`, `beginInto`, `finishInto` and `headerName`, each taking a
+  primitive or a caller-owned `traceConfig`/`traceRecord`/`response`. `dispatch`
+  copies its module singleton into a local before every call, adopts the record
+  back into a fresh local before `finishInto`, and uses a same-module private
+  `routeRequest` so every exit path passes through one finish call.
+- **The id header is set before routing, not only at finish.** `response.send()`
+  serializes immediately, so a CORS preflight that answers `204`/`403` would
+  miss a header added afterwards. `handle` sets the configured header right
+  after `beginInto`; `finishInto` writes the same value again on the in-memory
+  response, and headermap.set replaces rather than appends.
+- **The access line is deliberately narrow.** Paths are the raw target
+  (query included) truncated to 256 characters with control characters
+  replaced, methods to 16, ids to 64 safe characters, and the file stops at
+  1 MiB. Nothing reads the request body, headers, cookies, CSRF token or
+  config values. `std log.sr`'s `toFile` overwrites the file and its default
+  sink is stdout, so this module uses `eprintln` plus a guarded read/rewrite
+  instead; neither std module was changed.

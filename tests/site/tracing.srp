@@ -1,0 +1,15 @@
+{
+    name: "tracing_site",
+    domain: "localhost",
+    port: 18090,
+    public: "public",
+    auto_serve_eml: true,
+    etag: true,
+    request_id: {
+        enabled: true,
+        header: "X-Request-Id",
+        accept_incoming: true,
+        log_file: "output/trace.log"
+    },
+    output: "tracing_site.exe"
+}

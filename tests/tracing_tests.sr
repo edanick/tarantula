@@ -1,0 +1,13 @@
+import * from tracing_checks;
+
+// Tracing checks live in their own binary (tests10.srp); the bootstrap
+// compiler faults at startup when every concern is linked into one executable.
+void main() {
+    tracing_checks.checkDefaultsAndParsing();
+    tracing_checks.checkHeaderName();
+    tracing_checks.checkGeneratedAndIncomingIds();
+    tracing_checks.checkAccessLineFormat();
+    tracing_checks.checkNoSecretsAndBounds();
+    tracing_checks.checkSiteWiring();
+    printline("all tracing checks passed");
+}

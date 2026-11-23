@@ -28,7 +28,7 @@ public void checkDefaultsAndParsing() {
     // rate_limit object is simply unthrottled).
     configNode absent = new configNode();
     rateLimitConfig untouched = new rateLimitConfig();
-    ratelimit.configureInto(untouched, absent);
+    ratelimit.configureRateLimitInto(untouched, absent);
     expect(untouched.windowMs == 60000, 5);
     expect(untouched.maxRequests == 60, 6);
     expect(!untouched.enabled, 7);
@@ -37,11 +37,11 @@ public void checkDefaultsAndParsing() {
     config.parseConfigInto(node,
         "{ enabled: true, window_ms: 5000, max: 3, key_header: \" X-Client \" }");
     rateLimitConfig parsed = new rateLimitConfig();
-    ratelimit.configureInto(parsed, node);
+    ratelimit.configureRateLimitInto(parsed, node);
     expect(parsed.enabled, 8);
     expect(parsed.windowMs == 5000, 9);
     expect(parsed.maxRequests == 3, 10);
-    // configureInto stores the header verbatim; clientKey does the trimming.
+    // configureRateLimitInto stores the header verbatim; clientKey does the trimming.
     expect(parsed.keyHeader == " X-Client ", 11);
 
     // A configured 60000 ms window survives parsing unchanged; only the
@@ -51,7 +51,7 @@ public void checkDefaultsAndParsing() {
     config.parseConfigInto(node, "{ enabled: true, window_ms: 60000, max: 500000, "
         + "key_header: \"" + longHeader + "\" }");
     rateLimitConfig parsedMinute = new rateLimitConfig();
-    ratelimit.configureInto(parsedMinute, node);
+    ratelimit.configureRateLimitInto(parsedMinute, node);
     expect(parsedMinute.windowMs == 60000, 12);
     expect(parsedMinute.maxRequests == 100000, 13);
     expect(parsedMinute.keyHeader.length == 128, 14);
@@ -59,7 +59,7 @@ public void checkDefaultsAndParsing() {
     // The only window clamp is the 24-hour ceiling.
     config.parseConfigInto(node, "{ window_ms: 90000000 }");
     rateLimitConfig capped = new rateLimitConfig();
-    ratelimit.configureInto(capped, node);
+    ratelimit.configureRateLimitInto(capped, node);
     expect(capped.windowMs == 86400000, 19);
 
     // Same-module adopt copies every field.

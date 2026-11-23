@@ -28,3 +28,10 @@ tests/output/error_*.html
 
 # Rate-limit test fixtures, written at runtime by tests9.srp
 tests/output/ratelimit_*.cfg
+
+# Tracing test fixtures, written at runtime by tests10.srp
+tests/output/tracing_*.cfg
+tests/output/trace_access.log
+
+# Live tracing smoke log (tests/site/tracing.srp, port 18090)
+tests/site/output/trace.log

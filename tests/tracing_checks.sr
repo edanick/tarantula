@@ -1,0 +1,258 @@
+import * from fs;
+import * from config;
+import * from http_server;
+import * from site;
+import * from tracing;
+
+// Request id / access-log checks live in their own binary (tests10.srp). The
+// bootstrap compiler faults at startup when every concern is linked into one
+// executable, so this suite imports only the modules this feature needs.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string configFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+private bool isHexId(string value) {
+    if (value.length != 32) { return false; }
+    for (int i = 0; i < value.length; i++) {
+        char c = value[i];
+        if (c >= '0' && c <= '9') { continue; }
+        if (c >= 'a' && c <= 'f') { continue; }
+        return false;
+    }
+    return true;
+}
+
+private string logPath() {
+    return "tests/output/trace_access.log";
+}
+
+private void wipeLog() {
+    fs.createDir("tests/output");
+    fs.writeString(logPath(), "");
+}
+
+public void checkDefaultsAndParsing() {
+    traceConfig defaults = new traceConfig();
+    expect(defaults.enabled, 1);
+    expect(defaults.header == "X-Request-Id", 2);
+    expect(defaults.acceptIncoming, 3);
+    expect(defaults.logFile == "", 4);
+    expect(defaults.logEnabled, 5);
+
+    configNode absent = new configNode();
+    traceConfig untouched = new traceConfig();
+    tracing.configureInto(untouched, absent);
+    expect(untouched.enabled && untouched.logEnabled, 6);
+    expect(untouched.header == "X-Request-Id", 7);
+
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: false, header: \"X-Trace\", accept_incoming: false, "
+        + "log_file: \"output/trace.log\", log_enabled: false }");
+    traceConfig parsed = new traceConfig();
+    tracing.configureInto(parsed, node);
+    expect(!parsed.enabled, 8);
+    expect(parsed.header == "X-Trace", 9);
+    expect(!parsed.acceptIncoming, 10);
+    expect(parsed.logFile == "output/trace.log", 11);
+    expect(!parsed.logEnabled, 12);
+
+    // A hostile header name falls back to the default. (The log path is
+    // length-capped in configureInto; building a >1024-character string with
+    // repeated += crashes the self-host compiler's string runtime, so the
+    // live file-size bound is exercised with a byte[] below instead.)
+    string longHeader = "";
+    for (int i = 0; i < 300; i++) { longHeader += "x"; }
+    config.parseConfigInto(node, "{ header: \"" + longHeader + "\", "
+        + "log_file: \"output/trace.log\" }");
+    traceConfig bounded = new traceConfig();
+    tracing.configureInto(bounded, node);
+    expect(bounded.header == "X-Request-Id", 13);
+    expect(bounded.logFile == "output/trace.log", 14);
+
+    traceConfig adopted = new traceConfig();
+    adopted.adopt(parsed);
+    expect(adopted.header == parsed.header, 15);
+    expect(adopted.logFile == parsed.logFile, 16);
+    expect(adopted.enabled == parsed.enabled, 17);
+    printline("tracing config defaults and parsing ok");
+}
+
+public void checkHeaderName() {
+    traceConfig cfg = new traceConfig();
+    expect(tracing.headerName(cfg) == "X-Request-Id", 20);
+    cfg.header = "X-Trace-Id";
+    expect(tracing.headerName(cfg) == "X-Trace-Id", 21);
+    printline("tracing header name ok");
+}
+
+public void checkGeneratedAndIncomingIds() {
+    traceConfig cfg = new traceConfig();
+    traceRecord rec = new traceRecord();
+
+    tracing.beginInto(rec, cfg, "", 1000.0);
+    expect(isHexId(rec.id), 30);
+    expect(rec.startedAt == 1000.0, 31);
+
+    // A safe incoming id is adopted verbatim.
+    tracing.beginInto(rec, cfg, "client-supplied-123", 1100.0);
+    expect(rec.id == "client-supplied-123", 32);
+    expect(rec.startedAt == 1100.0, 33);
+
+    // Spaces, angle brackets, ampersands and overlong values are replaced.
+    tracing.beginInto(rec, cfg, "bad id", 1200.0);
+    expect(isHexId(rec.id), 34);
+    tracing.beginInto(rec, cfg, "bad<id>", 1200.0);
+    expect(isHexId(rec.id), 35);
+    tracing.beginInto(rec, cfg, "bad&id", 1200.0);
+    expect(isHexId(rec.id), 36);
+    string longId = "";
+    for (int i = 0; i < 65; i++) { longId += "a"; }
+    tracing.beginInto(rec, cfg, longId, 1200.0);
+    expect(isHexId(rec.id), 37);
+
+    // Opting out makes even a safe client value be replaced.
+    cfg.acceptIncoming = false;
+    tracing.beginInto(rec, cfg, "client-supplied-123", 1300.0);
+    expect(isHexId(rec.id), 38);
+
+    // A disabled tracer stores no id at all.
+    cfg.enabled = false;
+    tracing.beginInto(rec, cfg, "", 1400.0);
+    expect(rec.id == "", 39);
+    expect(rec.startedAt == 1400.0, 40);
+    printline("tracing generated and incoming ids ok");
+}
+
+public void checkAccessLineFormat() {
+    wipeLog();
+    traceConfig cfg = new traceConfig();
+    cfg.logFile = logPath();
+    traceRecord rec = new traceRecord();
+    rec.id = "abc123";
+    rec.startedAt = 100.0;
+    response probe = new response(-1);
+
+    tracing.finishInto(rec, cfg, probe, "GET", "/hello?a=1&b=2", 200, 125.5);
+
+    // The id is on the response; render() is pure on a -1 socket probe.
+    string rendered = probe.render("").toLower();
+    expect(rendered.contains("x-request-id: abc123"), 50);
+    expect(rec.method == "GET", 51);
+    expect(rec.path == "/hello?a=1&b=2", 52);
+    expect(rec.status == 200, 53);
+
+    string text = fs.readString(logPath());
+    int nl = -1;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '\n') { nl = i; }
+    }
+    expect(nl == text.length - 1, 54);
+    string line = text.substr(0, nl);
+    string prefix = "abc123 GET /hello?a=1&b=2 200 ";
+    expect(line.substr(0, prefix.length) == prefix, 55);
+    string tail = line.substr(prefix.length);
+    expect(tail.length > 2, 56);
+    expect(tail.substr(tail.length - 2) == "ms", 57);
+    string durationText = tail.substr(0, tail.length - 2);
+    float64 duration = (float64)durationText;
+    expect(duration >= 0.0, 58);
+    expect(duration < 1000000.0, 59);
+
+    // A clock rollback cannot produce a negative duration.
+    wipeLog();
+    rec.startedAt = 500.0;
+    tracing.finishInto(rec, cfg, new response(-1), "GET", "/", 200, 100.0);
+    string rolled = fs.readString(logPath());
+    expect(rolled.contains("abc123 GET / 200 "), 60);
+    printline("tracing access line format ok");
+}
+
+public void checkNoSecretsAndBounds() {
+    wipeLog();
+    traceConfig cfg = new traceConfig();
+    cfg.logFile = logPath();
+    traceRecord rec = new traceRecord();
+    rec.id = "safe-id";
+    rec.startedAt = 10.0;
+    response probe = new response(-1);
+    probe.header("Set-Cookie", "sid=TOPSECRETCOOKIE; HttpOnly");
+    probe.header("Authorization", "Bearer SECRETTOKEN");
+    probe.send("BODYSECRET");
+
+    string longPath = "/p";
+    for (int i = 0; i < 400; i++) { longPath += "q"; }
+    tracing.finishInto(rec, cfg, probe, "POST", longPath, 404, 12.0);
+
+    string text = fs.readString(logPath());
+    expect(!text.contains("TOPSECRETCOOKIE"), 70);
+    expect(!text.contains("SECRETTOKEN"), 71);
+    expect(!text.contains("BODYSECRET"), 72);
+    expect(!text.contains("HttpOnly"), 73);
+    expect(text.substr(0, 14) == "safe-id POST /", 74);
+
+    // Exactly one newline: a raw path cannot inject a second log line.
+    int newlines = 0;
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == '\n') { newlines++; }
+    }
+    expect(newlines == 1, 75);
+    expect(rec.path.length == 256, 76);
+
+    // A file that already exceeds the 1 MiB cap is left untouched. Writing a
+    // byte[] avoids the self-host compiler's string-concatenation limit.
+    byte[] huge = new byte[1048577];
+    for (int i = 0; i < huge.length; i++) { huge[i] = (byte)120; }
+    fs.write(logPath(), huge);
+    tracing.finishInto(rec, cfg, new response(-1), "GET", "/", 200, 20.0);
+    expect(fs.readString(logPath()).length == huge.length, 77);
+
+    // log_enabled gates the file but never the response header.
+    wipeLog();
+    cfg.logEnabled = false;
+    response quiet = new response(-1);
+    tracing.finishInto(rec, cfg, quiet, "GET", "/", 200, 20.0);
+    expect(fs.readString(logPath()).length == 0, 78);
+    expect(quiet.render("").toLower().contains("x-request-id: safe-id"), 79);
+
+    // Disabling the whole feature writes neither a header nor a log line.
+    wipeLog();
+    cfg.enabled = false;
+    response off = new response(-1);
+    tracing.finishInto(rec, cfg, off, "GET", "/", 200, 20.0);
+    expect(!off.render("").toLower().contains("x-request-id"), 80);
+    expect(fs.readString(logPath()).length == 0, 81);
+    printline("tracing log bounds and no secrets ok");
+}
+
+public void checkSiteWiring() {
+    fs.createDir("tests/output");
+    string manifest = configFile("tracing_site.cfg",
+        "{ domain: \"localhost\", port: 18090, "
+        + "request_id: { enabled: true, header: \"X-Trace-Id\", "
+        + "accept_incoming: false, log_file: \"output/trace.log\" } }");
+    siteConfig cfg = new siteConfig();
+    site.readInto(cfg, manifest);
+    expect(cfg.trace.enabled, 90);
+    expect(cfg.trace.header == "X-Trace-Id", 91);
+    expect(!cfg.trace.acceptIncoming, 92);
+    expect(cfg.trace.logFile == "output/trace.log", 93);
+
+    siteConfig adopted = new siteConfig();
+    adopted.adopt(cfg);
+    expect(adopted.trace.header == "X-Trace-Id", 94);
+    expect(adopted.trace.logFile == cfg.trace.logFile, 95);
+
+    siteConfig bare = new siteConfig();
+    site.readInto(bare, configFile("tracing_absent.cfg", "{ domain: \"localhost\" }"));
+    expect(bare.trace.enabled && bare.trace.logEnabled, 96);
+    expect(bare.trace.header == "X-Request-Id", 97);
+    printline("tracing site config wiring ok");
+}

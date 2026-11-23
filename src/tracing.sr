@@ -1,0 +1,278 @@
+import * from config;
+import * from crypto;
+import * from encoding;
+import * from fs;
+import * from http_server;
+import * from time;
+
+mod export tracing;
+
+// Request ids and one bounded access-log line per request (SPEC §11).
+//
+// The id and the log record follow the same cross-module rule as the rest of
+// Tarantula: every export takes a primitive or a CALLER-OWNED instance, fills
+// that instance through an `...Into` function, and returns either void or a
+// primitive. Nothing here returns a class for a caller to read fields off, and
+// no module-global instance ever crosses a boundary. `dispatch` keeps the one
+// live config and record holder and copies them into locals before each call.
+//
+// Std `log.sr` is the model for the one-line-per-event shape, but its `toFile`
+// overwrites the file and its default sink is stdout, so this module emits the
+// access line itself: `eprintln` for stderr, a bounded read/append for a file.
+// Time is the monotonic `time.now()` value the caller passes in; there are no
+// timers, threads or background writers.
+//
+// Bounds: incoming ids at most 64 safe characters, generated ids exactly 32
+// hex characters, configured header names at most 256 token characters, log
+// paths at most 1024 characters, logged paths at most 256 characters and log
+// files at most 1 MiB. No body, header, cookie, CSRF token or config value is
+// ever written to the log.
+
+private int maxIncomingIdChars() {
+    return 64;
+}
+
+private int generatedIdBytes() {
+    return 16;
+}
+
+private int maxHeaderChars() {
+    return 256;
+}
+
+private int maxLogPathChars() {
+    return 1024;
+}
+
+private int maxLoggedPathChars() {
+    return 256;
+}
+
+private int maxLoggedMethodChars() {
+    return 16;
+}
+
+private int maxLogBytes() {
+    return 1048576;
+}
+
+// `crypto.randomBytes(n)` fills n real bytes on Windows, but a Silver `byte[]`
+// slot occupies 8 bytes there: indexing yields one 64-bit word per slot and
+// `encoding.hexEncodeBytes` reads only its low byte. Drawing one byte at a time
+// gives exactly `count` independent random bytes on both core compilers (the
+// workaround documented in session.sr). 16 draws give a 32-character hex id.
+private string traceRandomHex(int count) {
+    string hex = "";
+    for (int i = 0; i < count; i++) {
+        byte[] one = crypto.randomBytes(1);
+        hex += encoding.hexEncodeBytes(one);
+    }
+    return hex;
+}
+
+private bool isDigitChar(char c) {
+    return c >= '0' && c <= '9';
+}
+
+private bool isLowerChar(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+private bool isUpperChar(char c) {
+    return c >= 'A' && c <= 'Z';
+}
+
+// An accepted client id may only contain characters that are safe in both a
+// response header and a space-delimited log line. Spaces, angle brackets,
+// ampersands, CR/LF and every other character are rejected.
+private bool safeIncomingId(string value) {
+    if (value.length == 0) { return false; }
+    if (value.length > maxIncomingIdChars()) { return false; }
+    for (int i = 0; i < value.length; i++) {
+        char c = value[i];
+        if (isDigitChar(c) || isLowerChar(c) || isUpperChar(c)) { continue; }
+        if (c == '.' || c == '_' || c == '-') { continue; }
+        return false;
+    }
+    return true;
+}
+
+// A configured header name has to be a valid HTTP token: no spaces, colons or
+// control characters, otherwise a config value could fold a header line.
+private bool safeHeaderName(string name) {
+    if (name.length == 0) { return false; }
+    if (name.length > maxHeaderChars()) { return false; }
+    for (int i = 0; i < name.length; i++) {
+        char c = name[i];
+        if (isDigitChar(c) || isLowerChar(c) || isUpperChar(c)) { continue; }
+        if (c == '-' || c == '_' || c == '.') { continue; }
+        return false;
+    }
+    return true;
+}
+
+// Control characters in a raw request target are replaced so a hostile path
+// cannot inject a second log line. The path is still the raw target — query
+// included — and is only shortened to the documented bound.
+private string logSafePath(string raw) {
+    string path = raw;
+    if (path.length > maxLoggedPathChars()) { path = path.substr(0, maxLoggedPathChars()); }
+    string safe = "";
+    for (int i = 0; i < path.length; i++) {
+        char c = path[i];
+        if ((int)c < 32 || (int)c == 127) { safe += "?"; }
+        else { safe += (string)c; }
+    }
+    return safe;
+}
+
+private string logSafeMethod(string raw) {
+    string verb = raw;
+    if (verb.length > maxLoggedMethodChars()) { verb = verb.substr(0, maxLoggedMethodChars()); }
+    string safe = "";
+    for (int i = 0; i < verb.length; i++) {
+        char c = verb[i];
+        if ((int)c < 32 || (int)c == 127) { safe += "?"; }
+        else { safe += (string)c; }
+    }
+    if (safe.length == 0) { return "-"; }
+    return safe;
+}
+
+class traceConfig {
+    public bool enabled;
+    public string header;
+    public bool acceptIncoming;
+    public string logFile;
+    public bool logEnabled;
+
+    construct {
+        this.enabled = true;
+        this.header = "X-Request-Id";
+        this.acceptIncoming = true;
+        this.logFile = "";
+        this.logEnabled = true;
+    }
+
+    // Same-module copy. `dispatch` fills a caller-owned local from its module
+    // singleton with this method before any cross-module call.
+    public void adopt(traceConfig other) {
+        this.enabled = other.enabled;
+        this.header = other.header;
+        this.acceptIncoming = other.acceptIncoming;
+        this.logFile = other.logFile;
+        this.logEnabled = other.logEnabled;
+    }
+}
+
+class traceRecord {
+    public string id;
+    public float64 startedAt;
+    public string method;
+    public string path;
+    public int status;
+
+    construct {
+        this.id = "";
+        this.startedAt = 0.0;
+        this.method = "";
+        this.path = "";
+        this.status = 0;
+    }
+
+    public void adopt(traceRecord other) {
+        this.id = other.id;
+        this.startedAt = other.startedAt;
+        this.method = other.method;
+        this.path = other.path;
+        this.status = other.status;
+    }
+}
+
+// Reads the `request_id` object of a site manifest into a caller-owned config.
+// A missing / non-object node leaves the documented defaults in place. Bad or
+// oversized values fall back to their defaults rather than being trusted.
+public void configureInto(traceConfig cfg, configNode node) {
+    cfg.enabled = true;
+    cfg.header = "X-Request-Id";
+    cfg.acceptIncoming = true;
+    cfg.logFile = "";
+    cfg.logEnabled = true;
+    if (node.kind != "object") { return; }
+
+    cfg.enabled = node.field("enabled").boolValue(true);
+    cfg.acceptIncoming = node.field("accept_incoming").boolValue(true);
+    cfg.logEnabled = node.field("log_enabled").boolValue(true);
+
+    string header = node.field("header").stringValue();
+    if (header.length > 0) {
+        if (!safeHeaderName(header)) { header = "X-Request-Id"; }
+        cfg.header = header;
+    }
+
+    string logFile = node.field("log_file").stringValue();
+    if (logFile.length > 0 && logFile.length <= maxLogPathChars()) {
+        cfg.logFile = logFile;
+    }
+}
+
+public string headerName(traceConfig cfg) {
+    return cfg.header;
+}
+
+// Starts one request. `incomingHeaderValue` is the configured header from the
+// live request; a safe value is adopted only when the site allows it. `now` is
+// the caller's time.now() reading (milliseconds), stored for the duration.
+public void beginInto(traceRecord rec, traceConfig cfg, string incomingHeaderValue, float64 now) {
+    rec.id = "";
+    rec.startedAt = now;
+    rec.method = "";
+    rec.path = "";
+    rec.status = 0;
+    if (!cfg.enabled) { return; }
+    if (cfg.acceptIncoming && safeIncomingId(incomingHeaderValue)) {
+        rec.id = incomingHeaderValue;
+        return;
+    }
+    rec.id = traceRandomHex(generatedIdBytes());
+}
+
+private void emitAccessLine(string path, string line) {
+    // eprintln already appends the newline. The file form explicitly appends
+    // one, and is only used when the configured directory exists.
+    if (path.length == 0) {
+        eprintln(line);
+        return;
+    }
+    string existing = "";
+    if (fs.exists(path)) { existing = fs.readString(path); }
+    if (existing.length > maxLogBytes()) { return; }
+    if (existing.length + line.length + 1 > maxLogBytes()) { return; }
+    fs.writeString(path, existing + line + "\n");
+}
+
+// Ends one request: attaches the id to the response and emits exactly one
+// access line. `status` is the status the dispatcher actually wrote, `now` a
+// second time.now() reading. Disabled tracing writes nothing; log_enabled only
+// gates the log, not the response header.
+public void finishInto(traceRecord rec, traceConfig cfg, response res, string method,
+                       string rawPath, int status, float64 now) {
+    if (!cfg.enabled) { return; }
+
+    string id = rec.id;
+    if (!safeIncomingId(id)) { id = traceRandomHex(generatedIdBytes()); }
+    rec.id = id;
+    rec.method = logSafeMethod(method);
+    rec.path = logSafePath(rawPath);
+    rec.status = status;
+
+    res.header(cfg.header, id);
+    if (!cfg.logEnabled) { return; }
+
+    float64 elapsed = now - rec.startedAt;
+    if (elapsed < 0.0) { elapsed = 0.0; }
+    if (elapsed > 86400000.0) { elapsed = 86400000.0; }
+    string line = id + " " + rec.method + " " + rec.path + " "
+        + (string)status + " " + (string)elapsed + "ms";
+    emitAccessLine(cfg.logFile, line);
+}

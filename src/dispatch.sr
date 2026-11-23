@@ -9,6 +9,7 @@ import * from security;
 import * from errors;
 import * from ratelimit;
 import * from time;
+import * from tracing;
 
 mod export dispatch;
 
@@ -26,6 +27,13 @@ private handlerProgram currentHandler = new handlerProgram();
 // only ever copied into caller-owned locals before a cross-module call.
 private rateState currentRateState = new rateState();
 private rateLimitConfig currentRateConfig = new rateLimitConfig();
+
+// Request tracing keeps one live policy and one record holder per process.
+// Neither global is ever passed to a cross-module call: configure copies the
+// policy into a local before adopting it, and handle copies the record back
+// into a fresh local before tracing.finishInto sees it.
+private traceConfig currentTrace = new traceConfig();
+private traceRecord currentRecord = new traceRecord();
 
 public int configuredPort() {
     return currentSite.port;
@@ -46,6 +54,12 @@ public void configure(string manifestFile) {
     currentRateConfig.adopt(loadedRateConfig);
     rateState freshRateState = new rateState();
     currentRateState.adopt(freshRateState);
+
+    // The site reader already parsed `request_id`; copy it into another local
+    // and adopt it into the module global through a same-module method.
+    traceConfig loadedTrace = new traceConfig();
+    loadedTrace.adopt(loadedSite.trace);
+    currentTrace.adopt(loadedTrace);
 
     cacheStore loadedCache = new cacheStore();
     loadedCache.configure(cache.exeDirectory(), currentSite.domain);
@@ -132,6 +146,23 @@ private bool checkRateLimit(rateState localState, rateLimitConfig cfg,
     return false;
 }
 
+// std `response` exposes no status getter and a handler may choose its own
+// status, so the status line in the pure builder is the single source of truth.
+// `render("")` does not write to the socket; the first 12 characters are
+// "HTTP/1.1 NNN". A malformed builder falls back to 200 rather than lying.
+private int statusOf(response res) {
+    string head = res.render("");
+    int code = 0;
+    for (int i = 9; i < head.length; i++) {
+        if (i >= 12) { break; }
+        char c = head[i];
+        if (c < '0' || c > '9') { break; }
+        code = code * 10 + ((int)c - 48);
+    }
+    if (code < 100) { return 200; }
+    return code;
+}
+
 public void handle(request req, response res) {
     // Every request gets a session before any response is written, including
     // 304/404/405 paths, so a first visit always receives its cookie. The
@@ -140,6 +171,34 @@ public void handle(request req, response res) {
 
     string rawPath = req.path;
     string method = req.method;
+
+    // Copy the module singleton into a caller-owned local before the
+    // cross-module tracing call; no module-global instance crosses a boundary.
+    traceConfig localTrace = new traceConfig();
+    localTrace.adopt(currentTrace);
+    traceRecord started = new traceRecord();
+    tracing.beginInto(started, localTrace,
+        http_server.requestHeader(tracing.headerName(localTrace)), time.now());
+
+    // send() serializes the response immediately, so the id must be on `res`
+    // before any route can answer — the CORS preflight short-circuit included.
+    // finishInto writes the same name/value again on the in-memory response;
+    // headermap.set replaces, so the wire carries exactly one id header.
+    if (localTrace.enabled) { res.header(tracing.headerName(localTrace), started.id); }
+
+    currentRecord.adopt(started);
+    int status = routeRequest(req, res, rawPath, method);
+
+    // Same-module adopt back into a fresh caller-owned local: the one live
+    // holder stays private to this module and finishInto sees a local copy.
+    traceRecord finished = new traceRecord();
+    finished.adopt(currentRecord);
+    tracing.finishInto(finished, localTrace, res, method, rawPath, status, time.now());
+}
+
+// All former early exits of handle now return the status actually written to
+// `res`. handle owns the single begin/finish pair, so every path logs once.
+private int routeRequest(request req, response res, string rawPath, string method) {
     string clean = router.cleanPath(rawPath);
 
     // Cross-module calls must receive caller-owned locals, never the module
@@ -163,7 +222,7 @@ public void handle(request req, response res) {
     string origin = http_server.requestHeader("Origin");
     string requestedMethod = http_server.requestHeader("Access-Control-Request-Method");
     if (security.handlePreflightInto(res, localSite, method, origin, requestedMethod)) {
-        return;
+        return statusOf(res);
     }
 
     // Every normal response — 200, 304, 404, 405, 429, 501 — carries the
@@ -181,7 +240,7 @@ public void handle(request req, response res) {
     if (rateCfg.enabled) {
         rateState rateLocal = new rateState();
         rateLocal.adopt(currentRateState);
-        if (!checkRateLimit(rateLocal, rateCfg, res, pages)) { return; }
+        if (!checkRateLimit(rateLocal, rateCfg, res, pages)) { return statusOf(res); }
         currentRateState.adopt(rateLocal);
     }
 
@@ -192,10 +251,10 @@ public void handle(request req, response res) {
         if (routeFound.target.isPublic) {
             fileResult routed = new fileResult();
             assets.resolveInto(localSite, localCache, clean, routed);
-            if (routed.present) { sendAsset(res, routed); return; }
+            if (routed.present) { sendAsset(res, routed); return statusOf(res); }
             res.status(404);
             res.send(errors.bodyFor(pages, 404));
-            return;
+            return statusOf(res);
         }
         // A matched logic route is executed by Tarantula's bounded server-
         // dialect interpreter (`src/handler.sr`): the source is lowered,
@@ -205,7 +264,7 @@ public void handle(request req, response res) {
             // The only 5xx dispatch emits today; the optional error route is
             // consulted here, with the safe static body as fallback.
             sendServerError(res, pages, localSite, localCache, req, 501);
-            return;
+            return statusOf(res);
         }
         string wantedPath = handler.sourcePath(localSite.root, routeFound.target.logic);
         handlerProgram localHandler = new handlerProgram();
@@ -222,15 +281,17 @@ public void handle(request req, response res) {
             // Flush the headers even when the handler only set a status.
             res.send("");
         }
-        return;
+        return statusOf(res);
     }
 
     if (routeFound.pathMatched) {
+        // The module-global site is read directly only for this pure string
+        // helper (no cross-module call and no field of a returned class).
         string allow = currentSite.allowHeader(clean);
         res.status(405);
         res.header("Allow", allow);
         res.send(errors.bodyFor(pages, 405));
-        return;
+        return statusOf(res);
     }
 
     fileResult asset = new fileResult();
@@ -238,12 +299,13 @@ public void handle(request req, response res) {
     if (asset.status == 403) {
         res.status(403);
         res.send(errors.bodyFor(pages, 403));
-        return;
+        return statusOf(res);
     }
     if (!asset.present) {
         res.status(404);
         res.send(errors.bodyFor(pages, 404));
-        return;
+        return statusOf(res);
     }
     sendAsset(res, asset);
+    return statusOf(res);
 }

@@ -1,6 +1,7 @@
 import * from config;
 import * from errors;
 import * from ratelimit;
+import * from tracing;
 
 mod export site;
 
@@ -116,6 +117,11 @@ class siteConfig {
     // policy (enabled, window, maximum and client-key header).
     public rateLimitConfig rateLimit;
 
+    // Request ids (SPEC §11). Parsed once here from the `request_id` object;
+    // the live per-request record stays in dispatch. Field names are camelCase
+    // while the manifest keys are snake_case, as with `rateLimit` above.
+    public traceConfig trace;
+
     construct {
         this.file = "";
         this.root = "";
@@ -138,6 +144,7 @@ class siteConfig {
         this.errorPageData = new errorPages();
         this.errorRoute = "";
         this.rateLimit = new rateLimitConfig();
+        this.trace = new traceConfig();
     }
 
     // Copies into the module singleton. Module-level values are read-only on
@@ -166,6 +173,7 @@ class siteConfig {
         this.errorPageData.adopt(other.errorPageData);
         this.errorRoute = other.errorRoute;
         this.rateLimit.adopt(other.rateLimit);
+        this.trace.adopt(other.trace);
     }
 
     public routeConfig findRoute(string urlPath, string method) {
@@ -316,7 +324,8 @@ public void readInto(siteConfig cfg, string manifestFile) {
     // not per request; a missing file falls back in errors.loadPageInto.
     cfg.errorRoute = doc.field("error_route").stringValue();
     if (cfg.errorRoute.length > 1024) { cfg.errorRoute = ""; }
-    ratelimit.configureInto(cfg.rateLimit, doc.field("rate_limit"));
+    ratelimit.configureRateLimitInto(cfg.rateLimit, doc.field("rate_limit"));
+    tracing.configureInto(cfg.trace, doc.field("request_id"));
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));
     cfg.errorPageData.adopt(loadedPages);
