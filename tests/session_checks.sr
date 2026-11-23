@@ -1,0 +1,84 @@
+import * from session;
+import * from http_server;
+
+// Session lifecycle, cookie attributes, CSRF token, typed slots, isolation,
+// expiry and destroy. Uses a -1 socket response so nothing is sent on a wire;
+// the live smoke test in the docs covers the real Set-Cookie header.
+public void checkSessions() {
+    session.clearAll();
+    response res = new response(-1);
+
+    session.beginWithCookie(res, "");
+    string first = session.currentId();
+    if (first.length != 32) { exit(90); }
+    if (session.sessionCount() != 1) { exit(91); }
+    string issued = session.lastCookieHeader();
+    if (issued.indexOf("sid=" + first) < 0) { exit(92); }
+    if (issued.indexOf("Path=/") < 0) { exit(93); }
+    if (issued.indexOf("HttpOnly") < 0) { exit(94); }
+    if (issued.indexOf("SameSite=Lax") < 0) { exit(95); }
+    if (issued.indexOf("Secure") >= 0) { exit(96); }
+
+    // A returning client keeps its id and gets no second Set-Cookie header.
+    session.beginWithCookie(res, "sid=" + first);
+    if (session.currentId() != first) { exit(97); }
+    if (session.sessionCount() != 1) { exit(98); }
+    if (session.lastCookieHeader().length != 0) { exit(99); }
+
+    // Typed slots survive a later request on the same session.
+    session.setValueInt("visits", 7);
+    session.setValueString("name", "Ada");
+    session.setValueBool("ready", true);
+    session.beginWithCookie(res, "sid=" + first);
+    if (session.getValueInt("visits", -1) != 7) { exit(100); }
+    if (session.getValueString("name", "") != "Ada") { exit(101); }
+    if (!session.getValueBool("ready", false)) { exit(102); }
+    if (session.getValueInt("absent", -1) != -1) { exit(103); }
+    if (session.getValueString("absent", "fallback") != "fallback") { exit(104); }
+    if (session.getValueBool("absent", true) != true) { exit(105); }
+    session.setValueInt("visits", 8);
+    if (session.getValueInt("visits", -1) != 8) { exit(106); }
+
+    // CSRF token: per session, stable across requests, not the session id.
+    string token = session.csrfToken();
+    if (token.length != 64) { exit(107); }
+    if (token == first) { exit(108); }
+    if (!session.csrfValid(token)) { exit(109); }
+    if (session.csrfValid("bad")) { exit(110); }
+    if (session.csrfValid("")) { exit(111); }
+    session.beginWithCookie(res, "sid=" + first);
+    if (session.csrfToken() != token) { exit(112); }
+
+    // A second browser gets its own id, slots and CSRF token.
+    session.beginWithCookie(res, "");
+    string second = session.currentId();
+    if (second == first) { exit(113); }
+    if (session.sessionCount() != 2) { exit(114); }
+    if (session.getValueInt("visits", -1) != -1) { exit(115); }
+    if (session.csrfToken() == token) { exit(116); }
+
+    // An expired session is pruned and replaced on the next begin.
+    session.beginWithCookie(res, "sid=" + first);
+    session.expireCurrent();
+    session.beginWithCookie(res, "sid=" + first);
+    string third = session.currentId();
+    if (third == first) { exit(117); }
+    if (session.sessionCount() != 2) { exit(118); }
+    if (session.getValueInt("visits", -1) != -1) { exit(119); }
+
+    // Destroy removes the store entry and emits a Max-Age=0 cookie.
+    session.beginWithCookie(res, "sid=" + third);
+    session.destroy(res);
+    if (session.currentId().length != 0) { exit(120); }
+    if (session.sessionCount() != 1) { exit(121); }
+    string cleared = session.lastCookieHeader();
+    if (cleared.indexOf("Max-Age=0") < 0) { exit(122); }
+    if (cleared.indexOf("HttpOnly") < 0) { exit(123); }
+    session.beginWithCookie(res, "sid=" + third);
+    if (session.currentId() == third) { exit(124); }
+
+    session.clearAll();
+    if (session.sessionCount() != 0) { exit(125); }
+    if (session.currentId().length != 0) { exit(126); }
+    printline("session checks ok");
+}

@@ -1,0 +1,8 @@
+import * from session_checks;
+
+// Session checks live in their own binary: the bootstrap compiler faults on
+// the larger module set when every check is linked into one executable.
+void main() {
+    session_checks.checkSessions();
+    printline("all session checks passed");
+}

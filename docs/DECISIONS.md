@@ -10,9 +10,11 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §16.4 — route `type` | **Packed string plus list alias.** `"POST|GET|DELETE"` and `"*"` work as written; `["POST","GET"]` resolves to the same method set. | `src/site.sr` → `routeConfig.fromNode` |
 
 Everything else in §16 stays open and unimplemented. In particular: the
-dialect front-end, the `state` keyword, sessions, the client dialect, the
-bytecode tier, TLS, and the rest of the features in §11 are **not** part of
-this first slice.
+dialect front-end, the `state` keyword, the client dialect, the bytecode tier,
+TLS, and the rest of the features in §11 are **not** part of this first slice.
+The session store, session cookie and per-session CSRF token are implemented
+in `src/session.sr` as a prerequisite for the later `state` keyword; they are
+**not** a `state` implementation.
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -36,5 +38,16 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The two test binaries pin their own order; see the comment in
+  sets. The three test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
+- **Session ids are drawn one byte at a time.** On Windows,
+  `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
+  8 bytes wide, so `encoding.hexEncodeBytes` over the whole array sees only
+  `ceil(n/8)` random bytes. `src/session.sr` calls `crypto.randomBytes(1)`
+  repeatedly and hex-encodes each 1-byte array instead — verified to give 16
+  independent random bytes on both core compilers. Without this workaround a
+  128-bit id had only 16 bits of entropy.
+- **Session cookie policy:** `HttpOnly` + `SameSite=Lax`, issued only when a
+  session is first created; `Path=/`. `Secure` is left off while the server
+  serves local HTTP. Expiry uses `time.now()` (platform monotonic clock) and
+  defaults to 30 minutes.

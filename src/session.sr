@@ -1,0 +1,336 @@
+import * from http_server;
+import * from cookies;
+import * from crypto;
+import * from encoding;
+import * from time;
+
+mod export session;
+
+// Server-side sessions (SPEC §8, §11, §12).
+//
+// One session per browser, keyed by an unguessable id carried in a cookie.
+// The store, the current-request context and the lifetime live in this module
+// only; callers reach them through qualified functions with primitive
+// arguments and returns. That shape avoids the two bootstrap-compiler
+// landmines this project already works around: a module-global instance must
+// never cross a module boundary, and a class returned by a cross-module free
+// function must never have its fields read.
+//
+// Cookies are issued with HttpOnly and SameSite=Lax (§12). A CSRF token is
+// generated per session and is available to handlers; it is deliberately not
+// written to any log, diagnostic or cache record. The token is not put in the
+// cookie, so a leaked cookie alone is not enough to pass a CSRF check.
+//
+// Time comes from `time.now()` (milliseconds on the platform monotonic
+// clock). Sessions live in memory for the life of the server process; no
+// persistence format is invented here.
+//
+// Cookie policy is: issue the cookie only when a session is first created.
+// A returning client that sends a valid id gets no new Set-Cookie header;
+// `destroy` emits one with Max-Age=0 so the browser drops the id.
+
+class sessionData {
+    public string id;
+    public float64 createdAt;
+    public float64 expiresAt;
+    public string csrf;
+
+    // Typed state slots — the storage the later `state` keyword lowers into.
+    // Three parallel name/value pairs keep every slot a plain typed local
+    // array; no `object` locals are used (they do not parse on either core
+    // compiler).
+    public string[] intSlotNames;
+    public int[] intSlots;
+    public string[] stringSlotNames;
+    public string[] stringSlots;
+    public string[] boolSlotNames;
+    public bool[] boolSlots;
+
+    construct {
+        this.id = "";
+        this.createdAt = 0.0;
+        this.expiresAt = 0.0;
+        this.csrf = "";
+        this.intSlotNames = [];
+        this.intSlots = [];
+        this.stringSlotNames = [];
+        this.stringSlots = [];
+        this.boolSlotNames = [];
+        this.boolSlots = [];
+    }
+
+    public bool expired(float64 now) {
+        return now >= this.expiresAt;
+    }
+
+    public int getInt(string key, int fallback) {
+        for (int i = 0; i < this.intSlotNames.length; i++) {
+            if (this.intSlotNames[i] == key) { return this.intSlots[i]; }
+        }
+        return fallback;
+    }
+
+    public void setInt(string key, int value) {
+        for (int i = 0; i < this.intSlotNames.length; i++) {
+            if (this.intSlotNames[i] == key) { this.intSlots[i] = value; return; }
+        }
+        this.intSlotNames.push(key);
+        this.intSlots.push(value);
+    }
+
+    public string getString(string key, string fallback) {
+        for (int i = 0; i < this.stringSlotNames.length; i++) {
+            if (this.stringSlotNames[i] == key) { return this.stringSlots[i]; }
+        }
+        return fallback;
+    }
+
+    public void setString(string key, string value) {
+        for (int i = 0; i < this.stringSlotNames.length; i++) {
+            if (this.stringSlotNames[i] == key) { this.stringSlots[i] = value; return; }
+        }
+        this.stringSlotNames.push(key);
+        this.stringSlots.push(value);
+    }
+
+    public bool getBool(string key, bool fallback) {
+        for (int i = 0; i < this.boolSlotNames.length; i++) {
+            if (this.boolSlotNames[i] == key) { return this.boolSlots[i]; }
+        }
+        return fallback;
+    }
+
+    public void setBool(string key, bool value) {
+        for (int i = 0; i < this.boolSlotNames.length; i++) {
+            if (this.boolSlotNames[i] == key) { this.boolSlots[i] = value; return; }
+        }
+        this.boolSlotNames.push(key);
+        this.boolSlots.push(value);
+    }
+}
+
+// `crypto.randomBytes(n)` fills n real bytes on Windows, but a Silver `byte[]`
+// slot occupies 8 bytes there: indexing the array yields one 64-bit word per
+// slot, and `encoding.hexEncodeBytes` reads only its low byte. Drawing one
+// byte at a time and hex-encoding each 1-byte array gives exactly `count`
+// independent random bytes on both compilers (verified 2026-11-23). Doing
+// this here keeps the codec in std/encoding and the entropy in std/crypto.
+private string sessionRandomHex(int count) {
+    string hex = "";
+    for (int i = 0; i < count; i++) {
+        byte[] one = crypto.randomBytes(1);
+        hex += encoding.hexEncodeBytes(one);
+    }
+    return hex;
+}
+
+class sessionStore {
+    public sessionData[] sessions;
+    public float64 lifetimeMs;
+    public string cookieName;
+    public string lastSetCookie;
+
+    construct {
+        this.sessions = [];
+        this.lifetimeMs = 1800000.0;
+        this.cookieName = "sid";
+        this.lastSetCookie = "";
+    }
+
+    // A missing session is represented by an empty id, never by null, so a
+    // caller never has to compare a class against null across a boundary.
+    public sessionData find(string id) {
+        if (id.length == 0) { return new sessionData(); }
+        for (int i = 0; i < this.sessions.length; i++) {
+            if (this.sessions[i].id == id) { return this.sessions[i]; }
+        }
+        return new sessionData();
+    }
+
+    public void remove(string id) {
+        sessionData[] keep = [];
+        for (int i = 0; i < this.sessions.length; i++) {
+            if (this.sessions[i].id != id) { keep.push(this.sessions[i]); }
+        }
+        this.sessions = keep;
+    }
+
+    public void prune(float64 now) {
+        sessionData[] keep = [];
+        for (int i = 0; i < this.sessions.length; i++) {
+            if (!this.sessions[i].expired(now)) { keep.push(this.sessions[i]); }
+        }
+        this.sessions = keep;
+    }
+
+    public sessionData create(float64 now) {
+        sessionData fresh = new sessionData();
+        fresh.id = sessionRandomHex(16);
+        fresh.csrf = sessionRandomHex(32);
+        fresh.createdAt = now;
+        fresh.expiresAt = now + this.lifetimeMs;
+        this.sessions.push(fresh);
+        return fresh;
+    }
+
+    public void clear() {
+        this.sessions = [];
+        this.lastSetCookie = "";
+    }
+}
+
+class sessionContext {
+    public string id;
+    public string csrf;
+    public bool valid;
+
+    construct {
+        this.id = "";
+        this.csrf = "";
+        this.valid = false;
+    }
+
+    public void adopt(sessionData fromSession) {
+        this.id = fromSession.id;
+        this.csrf = fromSession.csrf;
+        this.valid = true;
+    }
+
+    public void clear() {
+        this.id = "";
+        this.csrf = "";
+        this.valid = false;
+    }
+}
+
+private sessionStore theStore = new sessionStore();
+private sessionContext theContext = new sessionContext();
+
+private sessionData currentSession() {
+    return theStore.find(theContext.id);
+}
+
+private void emitCookie(response res, sessionData forSession, int maxAge) {
+    cookie issued = new cookie(theStore.cookieName, forSession.id);
+    issued.setPath("/");
+    issued.setHttpOnly(true);
+    issued.setSameSite("Lax");
+    if (maxAge >= 0) { issued.setMaxAge(maxAge); }
+    string text = issued.serialize();
+    res.header("Set-Cookie", text);
+    theStore.lastSetCookie = text;
+}
+
+// Explicit-cookie form: the real handler uses `begin`, tests use this one to
+// simulate a returning browser without standing up a listener.
+public void beginWithCookie(response res, string cookieHeader) {
+    float64 now = time.now();
+    theStore.lastSetCookie = "";
+    theStore.prune(now);
+
+    string incomingId = "";
+    if (cookieHeader.length > 0) {
+        cookies.multimap jar = cookies.parse(cookieHeader);
+        incomingId = jar.get(theStore.cookieName);
+    }
+    sessionData current = theStore.find(incomingId);
+    bool fresh = false;
+    if (current.id.length == 0 || current.expired(now)) {
+        current = theStore.create(now);
+        fresh = true;
+    }
+    theContext.adopt(current);
+    if (fresh) { emitCookie(res, current, -1); }
+}
+
+// Call once per request, before the response is sent. Reads the Cookie header
+// from the in-flight request; a new session gets a Set-Cookie header on `res`.
+public void begin(response res) {
+    beginWithCookie(res, http_server.requestHeader("Cookie"));
+}
+
+public string currentId() {
+    return theContext.id;
+}
+
+public string csrfToken() {
+    return theContext.csrf;
+}
+
+public bool csrfValid(string token) {
+    if (!theContext.valid) { return false; }
+    if (token.length == 0) { return false; }
+    return token == theContext.csrf;
+}
+
+public int sessionCount() {
+    return theStore.sessions.length;
+}
+
+public string lastCookieHeader() {
+    return theStore.lastSetCookie;
+}
+
+public string cookieName() {
+    return theStore.cookieName;
+}
+
+public void setLifetimeMs(int ms) {
+    if (ms > 0) { theStore.lifetimeMs = (float64)ms; }
+}
+
+// Force the current session past its expiry. Useful for tests and for an
+// administrative "expire this session now" without destroying its slots.
+public void expireCurrent() {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return; }
+    current.expiresAt = time.now() - 1.0;
+}
+
+public void setValueInt(string key, int value) {
+    sessionData current = currentSession();
+    if (current.id.length > 0) { current.setInt(key, value); }
+}
+
+public int getValueInt(string key, int fallback) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return fallback; }
+    return current.getInt(key, fallback);
+}
+
+public void setValueString(string key, string value) {
+    sessionData current = currentSession();
+    if (current.id.length > 0) { current.setString(key, value); }
+}
+
+public string getValueString(string key, string fallback) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return fallback; }
+    return current.getString(key, fallback);
+}
+
+public void setValueBool(string key, bool value) {
+    sessionData current = currentSession();
+    if (current.id.length > 0) { current.setBool(key, value); }
+}
+
+public bool getValueBool(string key, bool fallback) {
+    sessionData current = currentSession();
+    if (current.id.length == 0) { return fallback; }
+    return current.getBool(key, fallback);
+}
+
+// Removes the server-side session and tells the browser to drop its cookie.
+public void destroy(response res) {
+    string id = theContext.id;
+    if (id.length > 0) { theStore.remove(id); }
+    theContext.clear();
+    emitCookie(res, theContext, 0);
+}
+
+// Clears the store and the current context. Used by tests and by a server
+// restart path; no data is written to disk.
+public void clearAll() {
+    theStore.clear();
+    theContext.clear();
+}
