@@ -1,0 +1,11 @@
+import * from request_checks;
+
+// Request value parsing suite (tests6.srp). Kept in its own binary because the
+// bootstrap compiler faults when too many modules are linked into one program.
+void main() {
+    request_checks.checkUrlDecoding();
+    request_checks.checkQueryAndFormValues();
+    request_checks.checkHeaderValues();
+    request_checks.checkInterpreterValues();
+    printline("all request checks passed");
+}

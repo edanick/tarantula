@@ -11,6 +11,7 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §8 / §16.1 — `state` spelling | **A — `state int x = 1;`**, as written in the notes. The alternatives B–E are rejected. | `src/state.sr` (runtime) and `src/dialect.sr` (lowering) |
 | §16.2 — where the dialect front-end lives | **A — Tarantula owns the front-end.** It lowers dialect source to ordinary Silver; none of the core compilers change. | `src/dialect.sr` → `lowerStateInto` |
 | §15 / §8 — handler invocation | **A bounded interpreter owned by Tarantula.** A matched `logic` route is lowered by `dialect.lowerStateInto`, cached under `<exe dir>/cache/<domain>/server/` with FNV-1 + size invalidation, and interpreted with a documented statement subset. No bytecode format, no full Silver compiler, no core-compiler change. | `src/handler.sr` → `loadInto`/`executeInto`; `src/dispatch.sr` → `handle` |
+| §4.2 / §11 — request values | **One primitive-in/primitive-out helper module plus value expressions in the existing interpreter.** `src/request.sr` owns percent-decoding and the shared pair scanner; `request.query`, `request.form` and `request.header` are values in the already-supported statements, not new statement forms. Multipart, JSON bodies and string concatenation stay out of scope. | `src/request.sr`; `src/handler.sr` → `executeInto`; `src/dispatch.sr` |
 
 The rest of §16 stays open and unimplemented. In particular: the client
 dialect, the bytecode tier, TLS, and the rest of the features in §11 are
@@ -20,9 +21,13 @@ bounded subset documented in [the state page](<server/06. state.md>): typed
 write-backs at return points. Handler **invocation is now implemented** as a
 bounded interpreter (`src/handler.sr`): the lowered source is cached and
 interpreted per request, so a matched `logic` route answers with the handler's
-response instead of `501`. A full expression evaluator, exception handling in
-handlers, and a bytecode tier remain deliberately unimplemented; the exact
-executed subset is listed in [a handler file](<server/01. a handler file.md>).
+response instead of `501`. Request values are now readable too: `request.query`,
+`request.form` and `request.header` are value expressions in that interpreter,
+backed by `src/request.sr` and by the std `http_server.requestHeader` accessor.
+A full expression evaluator (including string concatenation), exception
+handling in handlers, JSON bodies, multipart uploads and a bytecode tier remain
+deliberately unimplemented; the exact executed subset is listed in
+[a handler file](<server/01. a handler file.md>).
 
 ## Implementation notes (deviations forced by the current toolchain)
 
@@ -46,7 +51,7 @@ These are not owner decisions; they are facts a reader needs to know.
   with the same name and arity collide in dispatch. Keep every exported
   function name unique within the project.
 - **Import order is significant** on the bootstrap compiler for some module
-  sets. The three test binaries pin their own order; see the comment in
+  sets. The six test binaries pin their own order; see the comment in
   `tests/all_tests.sr`.
 - **Session ids are drawn one byte at a time.** On Windows,
   `crypto.randomBytes(n)` fills `n` real bytes, but a Silver `byte[]` slot is
@@ -70,9 +75,9 @@ These are not owner decisions; they are facts a reader needs to know.
   the function's final `}`. Indentation for those lines is taken from the
   first declaration. Unsupported `state` lines are copied through unchanged.
 - **Test binaries are one per concern.** `tests4.srp` holds the state runtime
-  and lowering checks and `tests5.srp` holds the handler load/cache/interpret
-  checks, so that the module set stays small; the first three manifests are
-  unchanged. The Rust bootstrap compiler currently cannot resolve project
+  and lowering checks, `tests5.srp` holds the handler load/cache/interpret
+  checks and `tests6.srp` holds the request-value checks, so that the module
+  set stays small; the first three manifests are unchanged. The Rust bootstrap compiler currently cannot resolve project
   modules from a `tests/` entry (it fails on all five manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both.
@@ -82,6 +87,15 @@ These are not owner decisions; they are facts a reader needs to know.
   pattern). Indexing an array field of a module global also faults on the
   self-host compiler: `dispatch.configure` reads the route list from its
   local `loadedSite`, never from `currentSite`.
+- **Request values cross no class boundary.** `src/request.sr` exports only
+  primitive-in/primitive-out functions; the bounded interpreter reads the
+  request's `path`, `method` and `body` fields into typed locals at the top of
+  `executeInto` and stores only those strings in its runtime. `request.query`
+  and `request.form` use the raw target/body; `request.header` deliberately
+  calls `http_server.requestHeader(name)` (the supported in-flight read) rather
+  than re-parsing a detached header block. The pure `headerValue(block, name)`
+  helper exists for tests and captured blocks. Decoding is bounded (8192 input
+  and output characters, 128 pairs) and malformed escapes are copied literally.
 - **`from` is a reserved identifier.** Naming a method-local variable `from`
   compiles on the self-host compiler but the Rust compiler rejects it; use a
   plain name such as `sourceIndex`.

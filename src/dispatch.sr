@@ -114,7 +114,10 @@ public void handle(request req, response res) {
             handler.loadInto(localHandler, localSite.root, localCache.serverDir,
                 routeFound.target.logic);
         }
-        handler.executeInto(localHandler, res, method, clean);
+        // The bare-new'd request carries the raw target (query included) and
+        // the body into the bounded interpreter; it reads its fields into
+        // locals there. `clean` stays the router's path-only spelling.
+        handler.executeInto(localHandler, res, req);
         if (!localHandler.responded) {
             // Flush the headers even when the handler only set a status.
             res.send("");

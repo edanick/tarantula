@@ -1,0 +1,10 @@
+mod export echoform;
+
+// Live smoke for request.form(name) over an application/x-www-form-urlencoded
+// body. No multipart or JSON parsing is involved.
+public void handle() {
+    string who = request.form("name");
+    response.setStatus(200);
+    response.header("X-Handler", "echoform");
+    response.send(who);
+}

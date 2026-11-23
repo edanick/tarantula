@@ -1,0 +1,10 @@
+mod export trace;
+
+// Live smoke for request.header(name): the interpreter calls the supported
+// http_server.requestHeader accessor on the in-flight request.
+public void handle() {
+    string trace = request.header("X-Trace");
+    response.setStatus(200);
+    response.header("X-Handler", "trace");
+    response.send(trace);
+}

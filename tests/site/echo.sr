@@ -1,0 +1,10 @@
+mod export echo;
+
+// Live smoke for request.query(name): the raw target's query is decoded by
+// src/request.sr and read by the bounded interpreter in src/handler.sr.
+public void handle() {
+    string who = request.query("name");
+    response.setStatus(200);
+    response.header("X-Handler", "echo");
+    response.send(who);
+}

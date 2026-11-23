@@ -4,6 +4,7 @@ import * from cache;
 import * from dialect;
 import * from state;
 import * from http_server;
+import * from request;
 
 mod export handler;
 
@@ -67,7 +68,10 @@ class handlerProgram {
 }
 
 // A single token value. kind: -1 invalid, 0 int, 1 string, 2 bool,
-// 3 identifier (a local name, `request.method` or `request.path`).
+// 3 identifier (a local name, `request.method` or `request.path`),
+// 4 request accessor (`request.query("x")`, `request.form("x")`,
+// `request.header("X")`); valueString holds the accessor name and
+// requestArg holds its string argument.
 class handlerScanner {
     private string text;
     private int pos;
@@ -78,6 +82,7 @@ class handlerScanner {
     public string valueString;
     public bool valueBool;
     public string literalValue;
+    public string requestArg;
 
     construct(string line) {
         this.text = line;
@@ -88,6 +93,7 @@ class handlerScanner {
         this.valueString = "";
         this.valueBool = false;
         this.literalValue = "";
+        this.requestArg = "";
     }
 
     public int position() { return this.pos; }
@@ -180,12 +186,16 @@ class handlerScanner {
     }
 
     // Literal or identifier. Chained `request.method` / `request.path`
-    // identifiers are kept as one name so a send can read them.
+    // identifiers are kept as one name so a send can read them. The three
+    // call-shaped accessors are kept as kind 4 with their argument; the
+    // runtime resolves them through src/request.sr (or, for headers, through
+    // http_server.requestHeader) when the value is read.
     public bool readValue() {
         this.valueKind = -1;
         this.valueInt = 0;
         this.valueString = "";
         this.valueBool = false;
+        this.requestArg = "";
         this.skipSpaces();
         if (this.pos >= this.len) { return false; }
         char c = this.text[this.pos];
@@ -218,6 +228,15 @@ class handlerScanner {
         if (word == "request" && this.peek() == '.') {
             this.pos++;
             string member = this.readWord();
+            if (member == "query" || member == "form" || member == "header") {
+                if (!this.take('(') || !this.readLiteralString() || !this.take(')')) {
+                    return false;
+                }
+                this.valueKind = 4;
+                this.valueString = "request." + member;
+                this.requestArg = this.literalValue;
+                return true;
+            }
             word = "request." + member;
         }
         this.valueKind = 3;
@@ -233,6 +252,7 @@ class handlerRuntime {
     public response res;
     public string verb;
     public string currentPath;
+    public string currentBody;
     public string[] names;
     public int[] kinds;
     public int[] ints;
@@ -251,10 +271,11 @@ class handlerRuntime {
     public string lastHeaderValue;
     public string lastBody;
 
-    construct(response target, string methodName, string path) {
+    construct(response target, string methodName, string path, string bodyText) {
         this.res = target;
         this.verb = methodName;
         this.currentPath = path;
+        this.currentBody = bodyText;
         this.names = [];
         this.kinds = [];
         this.ints = [];
@@ -334,12 +355,35 @@ class handlerRuntime {
             this.strs[fromIndex], this.bools[fromIndex]);
     }
 
+    // A request accessor resolves to text at read time, but it is stored in a
+    // local as an ordinary string kind (1) so every later read of that local
+    // uses the same path as a literal string.
+    public int resolvedKind(handlerScanner scanner) {
+        if (scanner.valueKind == 4) { return 1; }
+        return scanner.valueKind;
+    }
+
     public string valueText(handlerScanner scanner) {
         if (scanner.valueKind == 1) { return scanner.valueString; }
         if (scanner.valueKind == 0) { return (string)scanner.valueInt; }
         if (scanner.valueKind == 2) {
             if (scanner.valueBool) { return "true"; }
             return "false";
+        }
+        if (scanner.valueKind == 4) {
+            if (scanner.valueString == "request.query") {
+                return request.queryValue(this.currentPath, scanner.requestArg);
+            }
+            if (scanner.valueString == "request.form") {
+                return request.formValue(this.currentBody, scanner.requestArg);
+            }
+            if (scanner.valueString == "request.header") {
+                // The supported live header read path: the std module parses
+                // the in-flight request, which the bounded interpreter cannot
+                // do from a detached header string.
+                return http_server.requestHeader(scanner.requestArg);
+            }
+            return "";
         }
         if (scanner.valueKind == 3) {
             int at = this.findLocal(scanner.valueString);
@@ -529,7 +573,7 @@ private void executeAssignment(handlerRuntime rt, handlerScanner scanner, string
         if (sourceIndex >= 0) { rt.copyLocal(sourceIndex, at); }
         return;
     }
-    rt.setValue(at, scanner.valueKind, rt.valueInt(scanner),
+    rt.setValue(at, rt.resolvedKind(scanner), rt.valueInt(scanner),
         rt.valueText(scanner), rt.valueBool(scanner));
 }
 
@@ -721,9 +765,18 @@ public void loadInto(handlerProgram program, string siteRoot, string cacheDir, s
     program.rebuilt = true;
 }
 
-// Interpret the lowered source against a caller-owned response instance.
-public void executeInto(handlerProgram program, response res, string method, string path) {
-    handlerRuntime rt = new handlerRuntime(res, method, path);
+// Interpret the lowered source against a caller-owned response instance and
+// the caller's bare-new'd request. The request's string fields are copied into
+// typed locals before use (reading a field twice across a module boundary is a
+// documented landmine); the runtime stores only those strings, never the
+// request instance. `currentPath` is the RAW target, including any query
+// string, so `request.query(...)` can see it; `request.path` keeps the same
+// raw spelling the std request parser exposes.
+public void executeInto(handlerProgram program, response res, request req) {
+    string requestMethod = req.method;
+    string requestPath = req.path;
+    string requestBody = req.body;
+    handlerRuntime rt = new handlerRuntime(res, requestMethod, requestPath, requestBody);
     string[] lines = splitLines(program.source);
     int count = lines.length;
     if (count > 2000) { count = 2000; }

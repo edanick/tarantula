@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_request",
+    entry: "tests/request_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/request_tests.exe"
+}

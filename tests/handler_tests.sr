@@ -22,6 +22,14 @@ private void prepare() {
     fs.createDir("tests/output");
 }
 
+// executeInto now takes the bare-new'd request. Build one from a small raw
+// HTTP request so these checks exercise the same shape the server uses.
+private void runHandler(handlerProgram program, response res, string method, string path, string body) {
+    string raw = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n" + body;
+    request probeReq = new request(raw);
+    handler.executeInto(program, res, probeReq);
+}
+
 private void clearCache(string logicPath) {
     cacheStore store = new cacheStore();
     string key = handler.cacheKey(logicPath);
@@ -105,7 +113,7 @@ public void checkResponseCalls() {
     session.clearAll();
     response res = new response(-1);
     session.beginWithCookie(res, "");
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     expect(program.lastStatus == 202, 220);
     expect(program.lastHeader == "X-Probe", 221);
     expect(program.lastHeaderValue == "yes", 222);
@@ -141,11 +149,11 @@ public void checkBranching() {
     session.clearAll();
     response res = new response(-1);
     session.beginWithCookie(res, "");
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     expect(program.lastBody == "GETBRANCH", 240);
-    handler.executeInto(program, res, "POST", "/register");
+    runHandler(program, res, "POST", "/register", "");
     expect(program.lastBody == "POSTBRANCH", 241);
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     expect(program.lastBody == "GETBRANCH", 242);
 
     // request.method is also readable as a value.
@@ -156,7 +164,7 @@ public void checkBranching() {
     clearCache("handler_echo.sr");
     handlerProgram echo = new handlerProgram();
     handler.loadInto(echo, sourceDir, cacheDir, "handler_echo.sr");
-    handler.executeInto(echo, res, "DELETE", "/register");
+    runHandler(echo, res, "DELETE", "/register", "");
     expect(echo.lastBody == "DELETE", 243);
 
     // response.json keeps its spelling and routes the literal to send.
@@ -167,7 +175,7 @@ public void checkBranching() {
     clearCache("handler_json.sr");
     handlerProgram json = new handlerProgram();
     handler.loadInto(json, sourceDir, cacheDir, "handler_json.sr");
-    handler.executeInto(json, res, "GET", "/register");
+    runHandler(json, res, "GET", "/register", "");
     expect(json.lastBody == "{\"ok\":true}", 244);
     printline("handler branch checks ok");
 }
@@ -186,7 +194,7 @@ public void checkReturnAndUnsupported() {
     session.clearAll();
     response res = new response(-1);
     session.beginWithCookie(res, "");
-    handler.executeInto(stopped, res, "GET", "/register");
+    runHandler(stopped, res, "GET", "/register", "");
     expect(stopped.lastBody == "BEFORE", 250);
     expect(stopped.unsupported == 0, 251);
 
@@ -199,7 +207,7 @@ public void checkReturnAndUnsupported() {
     clearCache("handler_unknown.sr");
     handlerProgram unknown = new handlerProgram();
     handler.loadInto(unknown, sourceDir, cacheDir, "handler_unknown.sr");
-    handler.executeInto(unknown, res, "GET", "/register");
+    runHandler(unknown, res, "GET", "/register", "");
     expect(unknown.lastBody == "DONE", 252);
     expect(unknown.unsupported == 2, 253);
     expect(handler.unsupportedCount() == 2, 254);
@@ -215,19 +223,19 @@ public void checkStatePersistence() {
     response res = new response(-1);
     session.beginWithCookie(res, "");
     string firstId = session.currentId();
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     int first = (int)program.lastBody;
     expect(first == 2, 260);
 
     // Same session: the lowered write-back persisted the increment.
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     int second = (int)program.lastBody;
     expect(second == first + 1, 261);
 
     // A different browser gets its own slot and starts at the initializer.
     session.beginWithCookie(res, "");
     expect(session.currentId() != firstId, 262);
-    handler.executeInto(program, res, "GET", "/register");
+    runHandler(program, res, "GET", "/register", "");
     int other = (int)program.lastBody;
     expect(other == 2, 263);
     session.clearAll();

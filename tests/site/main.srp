@@ -10,6 +10,21 @@
             path: "register",
             type: "POST|GET",
             logic: "register.sr"
+        },
+        {
+            path: "echo",
+            type: "GET",
+            logic: "echo.sr"
+        },
+        {
+            path: "echoform",
+            type: "POST",
+            logic: "echoform.sr"
+        },
+        {
+            path: "trace",
+            type: "GET",
+            logic: "trace.sr"
         }
     ],
     output: "demo.exe"

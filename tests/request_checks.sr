@@ -1,0 +1,151 @@
+import * from fs;
+import * from cache;
+import * from http_server;
+import * from session;
+import * from handler;
+import * from request;
+
+// Query/form/header parsing and the interpreter's request-value expressions.
+// A separate binary (tests6.srp) keeps the module set small: the bootstrap
+// compiler faults at startup when every concern is linked into one executable.
+
+private string sourceDir = "tests/output";
+private string cacheDir = "tests/output";
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private void prepare() {
+    fs.createDir("tests/output");
+}
+
+// A raw POST with a query string, a header and a URL-encoded body. This is the
+// shape `new request(http_server.currentRaw())` sees on the live server.
+private string rawPost() {
+    return "POST /submit?who=Query%20Value&n=7 HTTP/1.1\r\n"
+        + "Host: localhost\r\n"
+        + "X-Trace: abc123\r\n"
+        + "Content-Type: application/x-www-form-urlencoded\r\n"
+        + "\r\n"
+        + "name=Ada&age=7";
+}
+
+private void loadProbe(handlerProgram program, string file, string source) {
+    fs.writeString(sourceDir + "/" + file, source);
+    handler.loadInto(program, sourceDir, cacheDir, file);
+}
+
+public void checkUrlDecoding() {
+    expect(request.urlDecode("%41%20%42") == "A B", 300);
+    expect(request.urlDecode("a+b+c") == "a b c", 301);
+    expect(request.urlDecode("100%") == "100%", 302);
+    expect(request.urlDecode("%ZZ") == "%ZZ", 303);
+    expect(request.urlDecode("mix%4") == "mix%4", 304);
+    expect(request.urlDecode("%41Z+end") == "AZ end", 305);
+    printline("request url decoding checks ok");
+}
+
+public void checkQueryAndFormValues() {
+    expect(request.queryValue("/s?q=hello%20world&x=2", "q") == "hello world", 310);
+    expect(request.queryValue("/s?q=hello%20world&x=2", "x") == "2", 311);
+    expect(request.queryValue("/s?q=first&q=second", "q") == "first", 312);
+    expect(request.queryValue("/s?q=first", "missing") == "", 313);
+    expect(request.queryValue("no-query-here", "q") == "", 314);
+    expect(request.queryValue("/s?x=1&&q=hello+world", "q") == "hello world", 315);
+    expect(request.queryValue("/s?%71=decoded", "q") == "decoded", 316);
+
+    expect(request.formValue("name=Ada&age=7", "name") == "Ada", 317);
+    expect(request.formValue("name=Ada&age=7", "age") == "7", 318);
+    expect(request.formValue("name=Ada&age=7", "missing") == "", 319);
+    expect(request.formValue("first=Ada&first=Grace", "first") == "Ada", 320);
+    expect(request.formValue("msg=hello+world", "msg") == "hello world", 321);
+    printline("request query/form value checks ok");
+}
+
+public void checkHeaderValues() {
+    string block = "Host: localhost\r\n"
+        + "x-trace:   abc123  \r\n"
+        + "X-Served: one\r\n"
+        + "\r\n";
+    expect(request.headerValue(block, "X-Trace") == "abc123", 330);
+    expect(request.headerValue(block, "X-SERVED") == "one", 331);
+    expect(request.headerValue(block, "missing") == "", 332);
+    expect(request.headerValue("no colon\r\nX: v\r\n", "X") == "v", 333);
+    printline("request header value checks ok");
+}
+
+public void checkInterpreterValues() {
+    prepare();
+
+    // Declaration: string x = request.form("name");
+    string declSource = "mod export probe;\n"
+        + "public void handle() {\n"
+        + "    string who = request.form(\"name\");\n"
+        + "    response.send(who);\n"
+        + "}\n";
+    handlerProgram decl = new handlerProgram();
+    loadProbe(decl, "request_decl.sr", declSource);
+    response res = new response(-1);
+    session.clearAll();
+    session.beginWithCookie(res, "");
+    request probeReq = new request(rawPost());
+    handler.executeInto(decl, res, probeReq);
+    expect(decl.unsupported == 0, 340);
+    expect(decl.lastBody == "Ada", 341);
+    expect(res.render(decl.lastBody).contains("\r\n\r\nAda"), 342);
+
+    // Assignment: x = request.query("who"); checks that the accessor is stored
+    // as a string local and still reads correctly afterwards.
+    string assignSource = "mod export probe;\n"
+        + "public void handle() {\n"
+        + "    string who = \"none\";\n"
+        + "    who = request.query(\"who\");\n"
+        + "    response.send(who);\n"
+        + "}\n";
+    handlerProgram assigned = new handlerProgram();
+    loadProbe(assigned, "request_assign.sr", assignSource);
+    handler.executeInto(assigned, res, probeReq);
+    expect(assigned.unsupported == 0, 343);
+    expect(assigned.lastBody == "Query Value", 344);
+
+    // Direct send: response.send(request.query("who"));
+    string directSource = "mod export probe;\n"
+        + "public void handle() {\n"
+        + "    response.send(request.query(\"who\"));\n"
+        + "}\n";
+    handlerProgram direct = new handlerProgram();
+    loadProbe(direct, "request_direct.sr", directSource);
+    handler.executeInto(direct, res, probeReq);
+    expect(direct.unsupported == 0, 345);
+    expect(direct.lastBody == "Query Value", 346);
+    expect(res.render(direct.lastBody).contains("Query Value"), 347);
+
+    // request.path is still readable and now keeps the raw target, query
+    // included (the router's cleaned path is used only for route matching).
+    string pathSource = "mod export probe;\n"
+        + "public void handle() {\n"
+        + "    response.send(request.path);\n"
+        + "}\n";
+    handlerProgram pathProgram = new handlerProgram();
+    loadProbe(pathProgram, "request_path.sr", pathSource);
+    handler.executeInto(pathProgram, res, probeReq);
+    expect(pathProgram.unsupported == 0, 348);
+    expect(pathProgram.lastBody == "/submit?who=Query%20Value&n=7", 349);
+
+    // request.header resolves through http_server.requestHeader. Offline (no
+    // in-flight request) that accessor returns ""; the live path is exercised
+    // by the server smoke test. This check proves the expression is accepted.
+    string headerSource = "mod export probe;\n"
+        + "public void handle() {\n"
+        + "    string trace = request.header(\"X-Trace\");\n"
+        + "    response.send(trace);\n"
+        + "}\n";
+    handlerProgram headerProgram = new handlerProgram();
+    loadProbe(headerProgram, "request_header.sr", headerSource);
+    handler.executeInto(headerProgram, res, probeReq);
+    expect(headerProgram.unsupported == 0, 350);
+    expect(headerProgram.lastBody == "", 351);
+    session.clearAll();
+    printline("request interpreter value checks ok");
+}

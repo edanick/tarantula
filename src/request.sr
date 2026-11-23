@@ -1,0 +1,152 @@
+mod export request;
+
+// Request value parsing — query strings, URL-encoded form bodies and raw
+// header blocks. Everything here is primitive-in/primitive-out: strings and
+// ints only, so no class instance crosses a module boundary (the bootstrap
+// compiler mis-indexes fields on cross-module class returns).
+//
+// This module is the single home for percent-decoding and for the shared
+// `&`-separated `key=value` pair scanner. `queryValue`, `formValue` and the
+// handler interpreter's `request.query`/`request.form` values all use it;
+// there is deliberately no second decoder elsewhere in Tarantula.
+//
+// Bounds: at most 8192 input characters and 128 pairs are inspected, and a
+// decoded value is capped at 8192 characters. A trailing `%`, a `%` followed
+// by non-hex digits, an empty pair or an overlong input are not errors: they
+// are copied/ignored literally so a malformed request can never fault the
+// server or grow an unbounded string.
+
+// A decoded `%HH` byte is emitted as the character with that code (ASCII for
+// the escapes used by HTML forms). Multi-byte UTF-8 sequences are NOT
+// reassembled: `%C3%A9` decodes to two Latin-1 characters, not one `é`.
+// Documented limitation; no UTF-8 codec is available here.
+
+private int limitOf(string text) {
+    if (text.length > 8192) { return 8192; }
+    return text.length;
+}
+
+private int indexOfChar(string text, char wanted) {
+    for (int i = 0; i < text.length; i++) {
+        if (text[i] == wanted) { return i; }
+    }
+    return -1;
+}
+
+// Portable index slice [start, endExclusive): the only multi-part substring
+// form that is identical on both core compilers (substr(start) tail plus a
+// substr(0, count) prefix).
+private string sliceSpan(string text, int start, int endExclusive) {
+    string tail = text.substr(start);
+    return tail.substr(0, endExclusive - start);
+}
+
+// One case-insensitive hex nibble, or -1. No library dependency.
+private int hexDigitValue(char c) {
+    int code = int(c);
+    if (code >= '0' && code <= '9') { return code - '0'; }
+    if (code >= 'a' && code <= 'f') { return code - 'a' + 10; }
+    if (code >= 'A' && code <= 'F') { return code - 'A' + 10; }
+    return -1;
+}
+
+// Decode `%HH` escapes and `+` to space. A lone `%` or a non-hex pair is
+// copied through unchanged, including the `%`. Output is capped at 8192
+// characters; the `parts` array keeps the accumulation linear.
+public string urlDecode(string text) {
+    string[] parts = [];
+    int produced = 0;
+    int i = 0;
+    int limit = limitOf(text);
+    while (i < limit && produced < 8192) {
+        char c = text[i];
+        if (c == '%' && i + 2 < limit) {
+            int high = hexDigitValue(text[i + 1]);
+            int low = hexDigitValue(text[i + 2]);
+            if (high >= 0 && low >= 0) {
+                parts.push((string)char(high * 16 + low));
+                produced++;
+                i += 3;
+                continue;
+            }
+        }
+        if (c == '+') { parts.push(" "); }
+        else { parts.push((string)c); }
+        produced++;
+        i++;
+    }
+    return parts.join("");
+}
+
+// Shared scanner for `&`-separated `key=value` pairs. `start` points just past
+// the `?` for a query and at 0 for a form body. Keys are decoded too, so a
+// percent-encoded name still matches; values are decoded only for the winning
+// pair. The FIRST match wins; a pair with no `=` has an empty value.
+private string pairValue(string text, int start, string name, int limit) {
+    int pairs = 0;
+    int pos = start;
+    while (pos <= limit && pairs < 128) {
+        int end = pos;
+        while (end < limit && text[end] != '&') { end++; }
+        string pair = sliceSpan(text, pos, end);
+        int equals = indexOfChar(pair, '=');
+        string key = pair;
+        string value = "";
+        if (equals >= 0) {
+            key = pair.substr(0, equals);
+            value = pair.substr(equals + 1);
+        }
+        if (urlDecode(key) == name) { return urlDecode(value); }
+        pairs++;
+        if (end >= limit) { break; }
+        pos = end + 1;
+    }
+    return "";
+}
+
+// Value of `name` in `/path?a=1&b=2` or in a bare `a=1&b=2` query. The split
+// is at the FIRST `?`; without a `?` there is no query and the answer is "".
+public string queryValue(string rawPathOrQuery, string name) {
+    int question = indexOfChar(rawPathOrQuery, '?');
+    if (question < 0) { return ""; }
+    return pairValue(rawPathOrQuery, question + 1, name, limitOf(rawPathOrQuery));
+}
+
+// Value of `name` in an `application/x-www-form-urlencoded` body. The same
+// pair grammar as a query string, with no leading `?`. The caller is
+// responsible for checking Content-Type; this parser does not inspect it.
+public string formValue(string body, string name) {
+    return pairValue(body, 0, name, limitOf(body));
+}
+
+// Value of `name` in a raw `\r\n`-separated header block. Names match
+// case-insensitively (both sides are lower-cased); the first match's value is
+// trimmed of spaces and tabs. Malformed lines without a colon are skipped.
+// This is useful for tests and for parsing a captured block; the LIVE handler
+// path is `request.header(name)` in the interpreter, which calls the
+// supported `http_server.requestHeader(name)` accessor on the in-flight
+// request (see docs/server/17) rather than re-parsing a header string.
+public string headerValue(string headerBlock, string name) {
+    string wanted = name.toLower();
+    int limit = limitOf(headerBlock);
+    int lines = 0;
+    int pos = 0;
+    while (pos < limit && lines < 128) {
+        int end = pos;
+        while (end < limit) {
+            if (end + 1 < limit && headerBlock[end] == '\r'
+                    && headerBlock[end + 1] == '\n') { break; }
+            end++;
+        }
+        string line = sliceSpan(headerBlock, pos, end);
+        int colon = indexOfChar(line, ':');
+        if (colon > 0) {
+            string key = line.substr(0, colon).trim().toLower();
+            if (key == wanted) { return line.substr(colon + 1).trim(); }
+        }
+        lines++;
+        if (end >= limit) { break; }
+        pos = end + 2;
+    }
+    return "";
+}
