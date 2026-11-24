@@ -37,3 +37,7 @@ tests/output/trace_fresh_*/
 # Live tracing smoke logs (tests/site/tracing.srp, port 18090)
 tests/site/output/trace.log
 output/
+
+# Upload test artifacts (tests17.srp and the uploads.srp smoke site)
+tests/output/uploads/
+tests/site/uploads/

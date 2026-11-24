@@ -5,6 +5,7 @@ import * from dialect;
 import * from state;
 import * from http_server;
 import * from request;
+import * from upload;
 
 mod export handler;
 
@@ -188,8 +189,9 @@ class handlerScanner {
     // Literal or identifier. Chained `request.method` / `request.path`
     // identifiers are kept as one name so a send can read them. The three
     // call-shaped accessors are kept as kind 4 with their argument; the
-    // runtime resolves them through src/request.sr (or, for headers, through
-    // http_server.requestHeader) when the value is read.
+    // runtime resolves them through src/request.sr, through src/upload.sr for
+    // a multipart body, or (for headers) through http_server.requestHeader
+    // when the value is read.
     public bool readValue() {
         this.valueKind = -1;
         this.valueInt = 0;
@@ -375,6 +377,24 @@ class handlerRuntime {
                 return request.queryValue(this.currentPath, scanner.requestArg);
             }
             if (scanner.valueString == "request.form") {
+                // Precedence: a multipart body is parsed with src/upload.sr's
+                // bounded defaults and the FILE part wins over a field part of
+                // the same name; a plain urlencoded body keeps the existing
+                // src/request.sr path. Content-Type comes from the supported
+                // live accessor. Invalid multipart falls through to the
+                // urlencoded path (which yields "" for a multipart body).
+                string contentType = http_server.requestHeader("Content-Type");
+                if (upload.isMultipart(contentType)) {
+                    string boundary = upload.boundaryFromContentType(contentType);
+                    multipartResult parsed = new multipartResult();
+                    uploadConfig cfg = new uploadConfig();
+                    upload.parseMultipartInto(parsed, this.currentBody, boundary, cfg);
+                    if (parsed.valid) {
+                        string fileText = upload.fileValue(parsed, scanner.requestArg);
+                        if (fileText.length > 0) { return fileText; }
+                        return upload.fieldValue(parsed, scanner.requestArg);
+                    }
+                }
                 return request.formValue(this.currentBody, scanner.requestArg);
             }
             if (scanner.valueString == "request.header") {

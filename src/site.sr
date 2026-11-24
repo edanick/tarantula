@@ -6,6 +6,7 @@ import * from tracing;
 import * from metrics;
 import * from response_compression;
 import * from client;
+import * from upload;
 
 mod export site;
 
@@ -148,6 +149,12 @@ class siteConfig {
     // and serves the cached in-memory result; there is no live file watching.
     public clientConfig client;
 
+    // Multipart uploads (SPEC §11). Parsed once here from the `uploads`
+    // object; dispatch copies it into a caller-owned local before parsing a
+    // request body. The transport caps a request at 8192 bytes, so the body
+    // and part limits are clamped in src/upload.sr regardless of config.
+    public uploadConfig upload;
+
     // Component discovery (SPEC 4.4, 13, 15 step 6). The optional `components`
     // object is kept as a raw config node; dispatch parses it with
     // components.configureComponentsInto. Keeping it here (instead of importing
@@ -182,6 +189,7 @@ class siteConfig {
         this.metrics = new metricConfig();
         this.compression = new compressionConfig();
         this.client = new clientConfig();
+        this.upload = new uploadConfig();
         this.componentsNode = new configNode();
     }
 
@@ -216,6 +224,7 @@ class siteConfig {
         this.metrics.adopt(other.metrics);
         this.compression.adopt(other.compression);
         this.client.adopt(other.client);
+        this.upload.adopt(other.upload);
         this.componentsNode = other.componentsNode;
     }
 
@@ -373,6 +382,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     metrics.configureMetricsInto(cfg.metrics, doc.field("metrics"));
     response_compression.configureCompressionInto(cfg.compression, doc.field("compression"));
     client.configureClientInto(cfg.client, doc.field("client"));
+    upload.configureUploadsInto(cfg.upload, doc.field("uploads"));
     cfg.componentsNode = doc.field("components");
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));

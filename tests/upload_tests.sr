@@ -1,0 +1,15 @@
+import * from upload_checks;
+
+// Multipart parsing / upload suite (tests17.srp). Kept in its own binary
+// because the bootstrap compiler faults when too many modules are linked into
+// one program.
+void main() {
+    upload_checks.checkDefaultsAndConfig();
+    upload_checks.checkBoundaryExtraction();
+    upload_checks.checkTwoPartBody();
+    upload_checks.checkEscapedQuotes();
+    upload_checks.checkRejections();
+    upload_checks.checkFilenameSanitizationAndSave();
+    upload_checks.checkSiteWiring();
+    printline("all upload checks passed");
+}

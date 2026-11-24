@@ -1,0 +1,21 @@
+{
+    name: "uploads_site",
+    port: 18097,
+    public: "public",
+    uploads: {
+        enabled: true,
+        max_body_bytes: 8192,
+        max_files: 8,
+        max_parts: 32,
+        temp_dir: "uploads",
+        max_part_bytes: 8192
+    },
+    routes: [
+        {
+            path: "upload",
+            type: "POST",
+            logic: "upload_echo.sr"
+        }
+    ],
+    output: "uploads_site.exe"
+}

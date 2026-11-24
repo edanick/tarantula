@@ -1,0 +1,581 @@
+import * from fs;
+import * from hash;
+import * from config;
+
+mod export upload;
+
+// Multipart form parsing and bounded temp-file writes (SPEC §11 "Uploads:
+// multipart parsing, size limits, temp files").
+//
+// TWO HARD LIMITS ARE DELIBERATE AND ARE NOT CLAIMED AWAY HERE:
+//
+// 1. The transport reads ONE fixed chunk. `silverc/std/http_server.sr`
+//    `acceptOnce()` does a single `net.recvRaw(client, 8192)` and the handler
+//    receives that text through `http_server.currentRaw()` / `new request(raw)`.
+//    That module cannot be changed by Tarantula. A multipart body larger than
+//    8192 bytes arrives TRUNCATED, so `maxBodyBytes` and `maxPartBytes` are
+//    clamped to 8192 and no "large file" support is claimed.
+// 2. A Silver `string` drops NUL bytes (`char(0).toString()` is ""), so
+//    `request.body` is not binary-safe. `fileValue` returns the part's VALUE
+//    TEXT (text files only); a file containing a 0x00 byte cannot be carried
+//    faithfully through this path. No arbitrary-binary upload is claimed.
+//
+// Everything here is primitive-in/primitive-out or uses the `...Into` +
+// caller-owned + same-module `adopt` pattern. No class instance is returned
+// across a module boundary, no module-global instance is passed into a
+// cross-module call, and every helper name is prefixed `upload`/`multipart`
+// because private names are global on the bootstrap compiler.
+//
+// The client-supplied filename is a LABEL, never a path: it is reduced to a
+// sanitized base name at parse time, and `saveFilePartsInto` uses only a
+// server-generated name plus an `[A-Za-z0-9]` extension taken from that base
+// name. The saved path is therefore always inside `<siteRoot>/<tempDir>/`.
+
+private int uploadAbsLimit() { return 8192; }
+private int uploadMaxFilesLimit() { return 32; }
+private int uploadMaxPartsLimit() { return 128; }
+private int uploadMaxBoundary() { return 128; }
+private int uploadMaxName() { return 256; }
+private int uploadMaxFilename() { return 128; }
+private int uploadMaxContentType() { return 128; }
+private int uploadMaxTempDir() { return 128; }
+private int uploadMaxPath() { return 1024; }
+private int uploadMaxExtension() { return 8; }
+
+private int uploadClamp(int value, int floor, int ceiling) {
+    if (value < floor) { return floor; }
+    if (value > ceiling) { return ceiling; }
+    return value;
+}
+
+// Portable span [start, endExclusive): single-argument tail plus a
+// substr(0, count) prefix. The two-argument form disagrees across compilers.
+private string uploadSlice(string text, int start, int endExclusive) {
+    string tail = text.substr(start);
+    return tail.substr(0, endExclusive - start);
+}
+
+private int uploadFindIgnoreCase(string text, string needle) {
+    if (needle.length == 0) { return -1; }
+    return text.toLower().indexOf(needle.toLower());
+}
+
+private int uploadFindFrom(string text, string needle, int start) {
+    if (needle.length == 0 || start < 0) { return -1; }
+    int limit = text.length - needle.length;
+    for (int i = start; i <= limit; i++) {
+        if (uploadSlice(text, i, i + needle.length) == needle) { return i; }
+    }
+    return -1;
+}
+
+private bool uploadStartsWith(string text, int pos, string part) {
+    if (pos < 0 || part.length == 0) { return false; }
+    if (pos + part.length > text.length) { return false; }
+    return uploadSlice(text, pos, pos + part.length) == part;
+}
+
+// A `temp_dir` is site data but still has to be a plain relative directory
+// name: no absolute path, no drive, no parent traversal, no control chars.
+private string uploadSafeTempDir(string raw) {
+    if (raw.length == 0) { return "uploads"; }
+    if (raw.length > uploadMaxTempDir()) { return "uploads"; }
+    if (raw[0] == '/' || raw[0] == '\\') { return "uploads"; }
+    if (raw.indexOf("..") >= 0) { return "uploads"; }
+    for (int i = 0; i < raw.length; i++) {
+        char c = raw[i];
+        if (c == ':' || c == '*' || c == '?' || c < ' ') { return "uploads"; }
+    }
+    return raw;
+}
+
+// Policy for one site's multipart handling. Parsed once by site.sr and copied
+// through caller-owned locals into dispatch; never a module global here.
+class uploadConfig {
+    public bool enabled;
+    public int maxBodyBytes;
+    public int maxFiles;
+    public int maxParts;
+    public string tempDir;
+    public int maxPartBytes;
+
+    construct {
+        this.enabled = true;
+        this.maxBodyBytes = 8192;
+        this.maxFiles = 8;
+        this.maxParts = 32;
+        this.tempDir = "uploads";
+        this.maxPartBytes = 8192;
+    }
+
+    public void adopt(uploadConfig other) {
+        this.enabled = other.enabled;
+        this.maxBodyBytes = other.maxBodyBytes;
+        this.maxFiles = other.maxFiles;
+        this.maxParts = other.maxParts;
+        this.tempDir = other.tempDir;
+        this.maxPartBytes = other.maxPartBytes;
+    }
+}
+
+// The parse result is CALLER-OWNED. `adopt` deep-copies the parallel arrays so
+// a local stays independent of whichever way the core compiler treats array
+// assignment (the same reason rateState does a deep copy).
+class multipartResult {
+    public bool valid;
+    public string error;
+    public string[] names;
+    public string[] filenames;
+    public string[] contentTypes;
+    public string[] values;
+    public bool[] isFile;
+    public int[] byteLengths;
+    public string[] savedPaths;
+
+    construct {
+        this.valid = false;
+        this.error = "";
+        this.names = [];
+        this.filenames = [];
+        this.contentTypes = [];
+        this.values = [];
+        this.isFile = [];
+        this.byteLengths = [];
+        this.savedPaths = [];
+    }
+
+    public void adopt(multipartResult other) {
+        this.valid = other.valid;
+        this.error = other.error;
+        this.names = uploadCopyStrings(other.names);
+        this.filenames = uploadCopyStrings(other.filenames);
+        this.contentTypes = uploadCopyStrings(other.contentTypes);
+        this.values = uploadCopyStrings(other.values);
+        this.isFile = uploadCopyBools(other.isFile);
+        this.byteLengths = uploadCopyInts(other.byteLengths);
+        this.savedPaths = uploadCopyStrings(other.savedPaths);
+    }
+}
+
+private string[] uploadCopyStrings(string[] source) {
+    string[] copy = [];
+    for (int i = 0; i < source.length; i++) { copy.push(source[i]); }
+    return copy;
+}
+
+private bool[] uploadCopyBools(bool[] source) {
+    bool[] copy = [];
+    for (int i = 0; i < source.length; i++) { copy.push(source[i]); }
+    return copy;
+}
+
+private int[] uploadCopyInts(int[] source) {
+    int[] copy = [];
+    for (int i = 0; i < source.length; i++) { copy.push(source[i]); }
+    return copy;
+}
+
+// Reads the `uploads` object of a site manifest into a caller-owned config.
+// A missing / non-object node leaves the documented defaults in place (which
+// means multipart is ON by default). Every number is silently clamped; an
+// unsafe temp_dir falls back to "uploads".
+public void configureUploadsInto(uploadConfig cfg, configNode node) {
+    cfg.enabled = true;
+    cfg.maxBodyBytes = uploadAbsLimit();
+    cfg.maxFiles = 8;
+    cfg.maxParts = 32;
+    cfg.maxPartBytes = uploadAbsLimit();
+    cfg.tempDir = "uploads";
+    if (node.kind != "object") { return; }
+
+    cfg.enabled = node.field("enabled").boolValue(true);
+    cfg.maxBodyBytes = uploadClamp(node.field("max_body_bytes").intValue(uploadAbsLimit()),
+        1, uploadAbsLimit());
+    cfg.maxFiles = uploadClamp(node.field("max_files").intValue(8), 0, uploadMaxFilesLimit());
+    cfg.maxParts = uploadClamp(node.field("max_parts").intValue(32), 1, uploadMaxPartsLimit());
+    cfg.maxPartBytes = uploadClamp(node.field("max_part_bytes").intValue(uploadAbsLimit()),
+        1, uploadAbsLimit());
+    cfg.tempDir = uploadSafeTempDir(node.field("temp_dir").stringValue());
+}
+
+public bool isMultipart(string contentType) {
+    if (contentType.length == 0) { return false; }
+    return contentType.toLower().contains("multipart/form-data");
+}
+
+// Extracts the boundary parameter of a Content-Type value. Optional quotes are
+// stripped; the result is bounded to 128 characters. "" means absent, not
+// multipart, or malformed.
+public string boundaryFromContentType(string contentType) {
+    if (!isMultipart(contentType)) { return ""; }
+    int at = uploadFindIgnoreCase(contentType, "boundary=");
+    if (at < 0) { return ""; }
+    string tail = contentType.substr(at + 9);
+    int end = 0;
+    while (end < tail.length && tail[end] != ';') { end++; }
+    string value = tail.substr(0, end).trim();
+    if (value.length >= 2 && value[0] == '"' && value[value.length - 1] == '"') {
+        value = value.substr(1).substr(0, value.length - 2);
+    }
+    if (value.length == 0 || value.length > uploadMaxBoundary()) { return ""; }
+    for (int i = 0; i < value.length; i++) {
+        char c = value[i];
+        if (c == '\r' || c == '\n' || c == ' ' || c == '\t' || c == '"') { return ""; }
+    }
+    return value;
+}
+
+// Short, safe, body-free error strings. Dispatch maps them to a status with
+// multipartErrorStatus; nothing here ever echoes request data into an error.
+private void uploadFail(multipartResult result, string message) {
+    result.valid = false;
+    result.error = message;
+}
+
+public int multipartErrorStatus(string error) {
+    if (error == "body too large") { return 413; }
+    if (error == "part too large") { return 413; }
+    if (error == "too many parts") { return 413; }
+    if (error == "too many files") { return 413; }
+    return 400;
+}
+
+// One header line's value from a bounded `\r\n`-separated header block. The
+// name is matched case-insensitively at the start of a line.
+private string uploadHeaderLine(string block, string headerName) {
+    int at = uploadFindIgnoreCase(block, headerName);
+    if (at < 0) { return ""; }
+    int end = at;
+    while (end < block.length && block[end] != '\r' && block[end] != '\n') { end++; }
+    string line = uploadSlice(block, at, end);
+    int colon = line.indexOf(":");
+    if (colon < 0) { return ""; }
+    return line.substr(colon + 1).trim();
+}
+
+// Position of a parameter token that starts a parameter (beginning of the
+// line or just after a `;`), so `name=` never matches inside `filename=`.
+private int uploadParamAt(string line, string token) {
+    int pos = 0;
+    while (pos <= line.length) {
+        int relative = uploadFindIgnoreCase(line.substr(pos), token);
+        if (relative < 0) { return -1; }
+        int at = pos + relative;
+        int before = at - 1;
+        while (before >= 0 && (line[before] == ' ' || line[before] == '\t')) { before--; }
+        if (before < 0 || line[before] == ';') { return at; }
+        pos = at + token.length;
+    }
+    return -1;
+}
+
+// Value of a quoted (or bare) `key=value` parameter. Escaped quotes and
+// backslashes inside a quoted value are unescaped; the result is bounded.
+private string uploadParamValue(string line, string key) {
+    string token = key + "=";
+    int at = uploadParamAt(line, token);
+    if (at < 0) { return ""; }
+    int pos = at + token.length;
+    while (pos < line.length && (line[pos] == ' ' || line[pos] == '\t')) { pos++; }
+    if (pos >= line.length) { return ""; }
+    string[] parts = [];
+    int produced = 0;
+    if (line[pos] == '"') {
+        pos++;
+        while (pos < line.length && produced < uploadMaxName()) {
+            char c = line[pos];
+            if (c == '"') { break; }
+            // Only `\"` and `\\` are quoted-pair escapes. A backslash before
+            // any other character is kept literally so a Windows-style client
+            // path (C:\dir\evil.txt) survives as a separator for uploadBaseName
+            // instead of being silently eaten as an escape.
+            if (c == '\\' && pos + 1 < line.length
+                    && (line[pos + 1] == '"' || line[pos + 1] == '\\')) {
+                parts.push((string)line[pos + 1]);
+                produced++;
+                pos += 2;
+                continue;
+            }
+            parts.push((string)c);
+            produced++;
+            pos++;
+        }
+    } else {
+        while (pos < line.length && produced < uploadMaxName()) {
+            char c = line[pos];
+            if (c == ';' || c == ',' || c == '\r' || c == '\n') { break; }
+            parts.push((string)c);
+            produced++;
+            pos++;
+        }
+    }
+    return parts.join("").trim();
+}
+
+// A client filename is reduced to a safe BASE NAME at parse time: separators
+// (both slashes), drive-ish characters and any character outside
+// [A-Za-z0-9._-] are dropped. "../../evil.txt" becomes "evil.txt". This value
+// is a label for fileName() and an extension source for saveFilePartsInto; it
+// is never joined into a path.
+private string uploadBaseName(string raw) {
+    if (raw.length == 0) { return ""; }
+    string normalized = "";
+    for (int i = 0; i < raw.length; i++) {
+        char c = raw[i];
+        if (c == '\\') { normalized += "/"; }
+        else { normalized += (string)c; }
+    }
+    int start = 0;
+    for (int i = 0; i < normalized.length; i++) {
+        if (normalized[i] == '/') { start = i + 1; }
+    }
+    string base = normalized.substr(start);
+    string[] kept = [];
+    int count = 0;
+    for (int i = 0; i < base.length && count < uploadMaxFilename(); i++) {
+        char c = base[i];
+        bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (safe) { kept.push((string)c); count++; }
+    }
+    string result = kept.join("");
+    if (result == "." || result == "..") { return ""; }
+    return result;
+}
+
+// The extension for a server-generated name: `[A-Za-z0-9]` only, at most 8
+// characters, lower-cased, with "bin" when the client supplied none.
+private string uploadExtension(string baseName) {
+    int dot = -1;
+    for (int i = 0; i < baseName.length; i++) {
+        if (baseName[i] == '.') { dot = i; }
+    }
+    string raw = "";
+    if (dot >= 0 && dot + 1 < baseName.length) { raw = baseName.substr(dot + 1); }
+    string[] kept = [];
+    int count = 0;
+    for (int i = 0; i < raw.length && count < uploadMaxExtension(); i++) {
+        char c = raw[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            kept.push((string)c);
+            count++;
+        }
+    }
+    string ext = kept.join("").toLower();
+    if (ext.length == 0) { return "bin"; }
+    return ext;
+}
+
+// Parses `multipart/form-data` parts into the caller-owned result. Fields and
+// files are stored in PARALLEL ARRAYS IN WIRE ORDER. Any rejection sets
+// valid=false and one of the short fixed errors above; it never throws and
+// never puts body content or a path into the error.
+public void parseMultipartInto(multipartResult result, string body, string boundary,
+                               uploadConfig cfg) {
+    result.names = [];
+    result.filenames = [];
+    result.contentTypes = [];
+    result.values = [];
+    result.isFile = [];
+    result.byteLengths = [];
+    result.savedPaths = [];
+    result.valid = false;
+    result.error = "";
+
+    if (boundary.length == 0 || boundary.length > uploadMaxBoundary()) {
+        uploadFail(result, "missing boundary");
+        return;
+    }
+    for (int i = 0; i < boundary.length; i++) {
+        char c = boundary[i];
+        if (c == '\r' || c == '\n') {
+            uploadFail(result, "missing boundary");
+            return;
+        }
+    }
+
+    int bodyLimit = uploadClamp(cfg.maxBodyBytes, 1, uploadAbsLimit());
+    int partLimit = uploadClamp(cfg.maxPartBytes, 1, uploadAbsLimit());
+    int partsCap = uploadClamp(cfg.maxParts, 1, uploadMaxPartsLimit());
+    int filesCap = uploadClamp(cfg.maxFiles, 0, uploadMaxFilesLimit());
+    if (body.length > bodyLimit) {
+        uploadFail(result, "body too large");
+        return;
+    }
+
+    string delim = "--" + boundary;
+    string endMarker = "\r\n" + delim;
+    int pos = 0;
+    if (uploadStartsWith(body, 0, "\r\n")) { pos = 2; }
+    int parts = 0;
+    int files = 0;
+    int guard = 0;
+    while (guard < uploadMaxPartsLimit() + 2) {
+        guard++;
+        if (!uploadStartsWith(body, pos, delim)) {
+            uploadFail(result, "malformed header");
+            return;
+        }
+        pos += delim.length;
+        if (uploadStartsWith(body, pos, "--")) {
+            result.valid = true;
+            return;
+        }
+        if (!uploadStartsWith(body, pos, "\r\n")) {
+            uploadFail(result, "malformed header");
+            return;
+        }
+        pos += 2;
+
+        int headerEnd = uploadFindFrom(body, "\r\n\r\n", pos);
+        if (headerEnd < 0) {
+            uploadFail(result, "malformed header");
+            return;
+        }
+        string headerText = uploadSlice(body, pos, headerEnd);
+        int contentStart = headerEnd + 4;
+        int next = uploadFindFrom(body, endMarker, contentStart);
+        if (next < 0) {
+            uploadFail(result, "malformed header");
+            return;
+        }
+        string value = uploadSlice(body, contentStart, next);
+        if (value.length > partLimit) {
+            uploadFail(result, "part too large");
+            return;
+        }
+        if (parts >= partsCap) {
+            uploadFail(result, "too many parts");
+            return;
+        }
+
+        string disposition = uploadHeaderLine(headerText, "content-disposition:");
+        if (disposition.length == 0) {
+            uploadFail(result, "malformed header");
+            return;
+        }
+        string name = uploadParamValue(disposition, "name");
+        if (name.length == 0) {
+            uploadFail(result, "missing name");
+            return;
+        }
+        bool partIsFile = uploadParamAt(disposition, "filename=") >= 0;
+        string partFilename = "";
+        if (partIsFile) {
+            if (files >= filesCap) {
+                uploadFail(result, "too many files");
+                return;
+            }
+            partFilename = uploadBaseName(uploadParamValue(disposition, "filename"));
+            files++;
+        }
+        string partType = uploadHeaderLine(headerText, "content-type:");
+        if (partType.length > uploadMaxContentType()) {
+            partType = partType.substr(0, uploadMaxContentType());
+        }
+
+        result.names.push(name);
+        result.filenames.push(partFilename);
+        result.contentTypes.push(partType);
+        result.values.push(value);
+        result.isFile.push(partIsFile);
+        result.byteLengths.push(value.length);
+        result.savedPaths.push("");
+        parts++;
+        pos = next + 2;
+    }
+    uploadFail(result, "too many parts");
+}
+
+// First non-file part with this name, else "".
+public string fieldValue(multipartResult result, string name) {
+    int count = result.names.length;
+    if (result.values.length < count) { count = result.values.length; }
+    if (result.isFile.length < count) { count = result.isFile.length; }
+    for (int i = 0; i < count; i++) {
+        if (!result.isFile[i] && result.names[i] == name) { return result.values[i]; }
+    }
+    return "";
+}
+
+// First FILE part with this name. Its VALUE TEXT is returned — text files
+// only; see the NUL limitation at the top of this module.
+public string fileValue(multipartResult result, string name) {
+    int count = result.names.length;
+    if (result.values.length < count) { count = result.values.length; }
+    if (result.isFile.length < count) { count = result.isFile.length; }
+    for (int i = 0; i < count; i++) {
+        if (result.isFile[i] && result.names[i] == name) { return result.values[i]; }
+    }
+    return "";
+}
+
+// Sanitized base name of the first FILE part with this name, else "".
+public string fileName(multipartResult result, string name) {
+    int count = result.names.length;
+    if (result.filenames.length < count) { count = result.filenames.length; }
+    if (result.isFile.length < count) { count = result.isFile.length; }
+    for (int i = 0; i < count; i++) {
+        if (result.isFile[i] && result.names[i] == name) { return result.filenames[i]; }
+    }
+    return "";
+}
+
+private string uploadJoinPath(string left, string right) {
+    if (left.length == 0) { return right; }
+    if (right.length == 0) { return left; }
+    string tail = left.substr(left.length - 1);
+    if (tail == "/" || tail == "\\") { return left + right; }
+    return left + "/" + right;
+}
+
+// CreateDirectoryA does not create intermediate parents. Walk the path one
+// segment at a time (the proven handler.sr pattern) so a fresh site's
+// `<siteRoot>/uploads/` exists before the first write.
+private void uploadEnsureDir(string dir) {
+    for (int i = 0; i <= dir.length; i++) {
+        if (i == dir.length || dir[i] == '/' || dir[i] == '\\') {
+            string step = uploadSlice(dir, 0, i);
+            if (step.length > 2) { fs.createDir(step); }
+        }
+    }
+}
+
+// Writes each file part into `<siteRoot>/<tempDir>/` under a SERVER-generated
+// name `upload-<index>-<fnv1-of-value>.<ext>`. The client filename is never
+// used as a path (only its sanitized `[A-Za-z0-9]` extension). Total bytes are
+// bounded by the (clamped) max body size; saved paths are recorded in the
+// result's `savedPaths` array in wire order, "" for non-written parts.
+public void saveFilePartsInto(multipartResult result, string siteRoot, uploadConfig cfg) {
+    if (!result.valid) { return; }
+    int bodyLimit = uploadClamp(cfg.maxBodyBytes, 1, uploadAbsLimit());
+    string dir = uploadJoinPath(siteRoot, uploadSafeTempDir(cfg.tempDir));
+    if (dir.length > uploadMaxPath()) { return; }
+    uploadEnsureDir(dir);
+
+    int count = result.values.length;
+    if (result.isFile.length < count) { count = result.isFile.length; }
+    if (result.filenames.length < count) { count = result.filenames.length; }
+    if (result.savedPaths.length < count) { count = result.savedPaths.length; }
+
+    string[] paths = [];
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        string stored = "";
+        if (result.isFile[i]) {
+            string value = result.values[i];
+            if (total + value.length <= bodyLimit) {
+                string ext = uploadExtension(result.filenames[i]);
+                string name = "upload-" + (string)i + "-" + (string)hash.fnv1(value) + "." + ext;
+                string full = uploadJoinPath(dir, name);
+                if (full.length <= uploadMaxPath()) {
+                    fs.writeString(full, value);
+                    stored = full;
+                    total += value.length;
+                }
+            }
+        }
+        paths.push(stored);
+    }
+    result.savedPaths = paths;
+}

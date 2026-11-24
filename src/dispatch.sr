@@ -17,6 +17,7 @@ import * from encoding;
 import * from response_compression;
 import * from client;
 import * from components;
+import * from upload;
 
 mod export dispatch;
 
@@ -494,6 +495,30 @@ private int routeRequest(request req, response res, string clean, string rawPath
         rateLocal.adopt(currentRateState);
         if (!checkRateLimit(rateLocal, rateCfg, res, pages)) { return statusOf(res); }
         currentRateState.adopt(rateLocal);
+    }
+
+    // Multipart uploads are parsed BEFORE routing, after every existing hook
+    // (session, request id, CORS/security, health, metrics, bundle, rate
+    // limit) has run in its original order. A rejected body never reaches a
+    // handler: oversized/full parts get 413, malformed parts get 400, with a
+    // safe configured-or-default error page body. A valid body has its file
+    // parts written into the site's bounded temp directory, then the normal
+    // pipeline continues. The transport's 8192-byte cap is documented in
+    // src/upload.sr; no large-file support is claimed here.
+    string contentType = http_server.requestHeader("Content-Type");
+    uploadConfig uploadCfg = new uploadConfig();
+    uploadCfg.adopt(localSite.upload);
+    if (uploadCfg.enabled && upload.isMultipart(contentType)) {
+        string boundary = upload.boundaryFromContentType(contentType);
+        multipartResult parsed = new multipartResult();
+        upload.parseMultipartInto(parsed, req.body, boundary, uploadCfg);
+        if (!parsed.valid) {
+            int uploadCode = upload.multipartErrorStatus(parsed.error);
+            res.status(uploadCode);
+            res.send(errors.bodyFor(pages, uploadCode));
+            return statusOf(res);
+        }
+        upload.saveFilePartsInto(parsed, localSite.root, uploadCfg);
     }
 
     routeMatch routeFound = new routeMatch();

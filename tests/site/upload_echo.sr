@@ -1,0 +1,10 @@
+mod export upload_echo;
+
+// Live smoke for a multipart POST: request.form("title") is resolved through
+// src/upload.sr when the in-flight Content-Type is multipart/form-data.
+public void handle() {
+    string who = request.form("title");
+    response.setStatus(200);
+    response.header("X-Handler", "upload_echo");
+    response.send(who);
+}

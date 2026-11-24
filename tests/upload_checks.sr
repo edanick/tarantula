@@ -1,0 +1,321 @@
+import * from fs;
+import * from config;
+import * from upload;
+import * from site;
+
+// Multipart parsing / upload checks live in their own binary (tests17.srp).
+// The bootstrap compiler faults at startup when too many concerns are linked
+// into one executable, so this suite imports only fs, config, upload and site.
+// All runtime output goes under tests/output/.
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string repeat(string ch, int count) {
+    string result = "";
+    for (int i = 0; i < count; i++) { result += ch; }
+    return result;
+}
+
+private string uploadTestFile(string name, string text) {
+    string path = "tests/output/" + name;
+    fs.writeString(path, text);
+    return path;
+}
+
+// A two-part body: one plain field and one text file part.
+private string uploadTestTwoParts(string boundary) {
+    return "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"title\"\r\n"
+        + "\r\n"
+        + "Hello\r\n"
+        + "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"note\"; filename=\"note.txt\"\r\n"
+        + "Content-Type: text/plain\r\n"
+        + "\r\n"
+        + "file body\r\n"
+        + "--" + boundary + "--\r\n";
+}
+
+public void checkDefaultsAndConfig() {
+    uploadConfig defaults = new uploadConfig();
+    expect(defaults.enabled, 1);
+    expect(defaults.maxBodyBytes == 8192, 2);
+    expect(defaults.maxFiles == 8, 3);
+    expect(defaults.maxParts == 32, 4);
+    expect(defaults.maxPartBytes == 8192, 5);
+    expect(defaults.tempDir == "uploads", 6);
+
+    configNode absent = new configNode();
+    uploadConfig untouched = new uploadConfig();
+    upload.configureUploadsInto(untouched, absent);
+    expect(untouched.enabled, 7);
+    expect(untouched.maxBodyBytes == 8192, 8);
+    expect(untouched.tempDir == "uploads", 9);
+
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: false, max_body_bytes: 100, max_files: 3, max_parts: 4, "
+        + "temp_dir: \"payloads\", max_part_bytes: 20 }");
+    uploadConfig cfg = new uploadConfig();
+    upload.configureUploadsInto(cfg, node);
+    expect(!cfg.enabled, 10);
+    expect(cfg.maxBodyBytes == 100, 11);
+    expect(cfg.maxFiles == 3, 12);
+    expect(cfg.maxParts == 4, 13);
+    expect(cfg.tempDir == "payloads", 14);
+    expect(cfg.maxPartBytes == 20, 15);
+
+    config.parseConfigInto(node,
+        "{ max_body_bytes: 99999, max_files: 999, max_parts: 999, "
+        + "max_part_bytes: 99999 }");
+    uploadConfig clamped = new uploadConfig();
+    upload.configureUploadsInto(clamped, node);
+    expect(clamped.maxBodyBytes == 8192, 16);
+    expect(clamped.maxFiles == 32, 17);
+    expect(clamped.maxParts == 128, 18);
+    expect(clamped.maxPartBytes == 8192, 19);
+
+    config.parseConfigInto(node,
+        "{ max_body_bytes: 0, max_files: -1, max_parts: 0, max_part_bytes: 0 }");
+    uploadConfig floored = new uploadConfig();
+    upload.configureUploadsInto(floored, node);
+    expect(floored.maxBodyBytes == 1, 20);
+    expect(floored.maxFiles == 0, 21);
+    expect(floored.maxParts == 1, 22);
+    expect(floored.maxPartBytes == 1, 23);
+
+    string[] unsafe = ["../escape", "/absolute", "C:\\drive", "a/../b", repeat("x", 200)];
+    for (int i = 0; i < unsafe.length; i++) {
+        config.parseConfigInto(node, "{ temp_dir: \"" + unsafe[i] + "\" }");
+        uploadConfig safe = new uploadConfig();
+        upload.configureUploadsInto(safe, node);
+        expect(safe.tempDir == "uploads", 30 + i);
+    }
+
+    uploadConfig adopted = new uploadConfig();
+    adopted.adopt(cfg);
+    expect(adopted.enabled == cfg.enabled, 40);
+    expect(adopted.maxBodyBytes == cfg.maxBodyBytes, 41);
+    expect(adopted.maxFiles == cfg.maxFiles, 42);
+    expect(adopted.maxParts == cfg.maxParts, 43);
+    expect(adopted.tempDir == cfg.tempDir, 44);
+    expect(adopted.maxPartBytes == cfg.maxPartBytes, 45);
+    printline("upload config defaults, parsing and clamps ok");
+}
+
+public void checkBoundaryExtraction() {
+    expect(upload.isMultipart("multipart/form-data; boundary=abc"), 50);
+    expect(upload.isMultipart("Multipart/Form-Data; boundary=abc"), 51);
+    expect(!upload.isMultipart("application/json"), 52);
+    expect(!upload.isMultipart(""), 53);
+
+    expect(upload.boundaryFromContentType("multipart/form-data; boundary=\"abc123\"") == "abc123", 54);
+    expect(upload.boundaryFromContentType("Multipart/Form-Data; charset=utf-8; boundary=XYZ") == "XYZ", 55);
+    expect(upload.boundaryFromContentType("multipart/form-data; boundary=abc; charset=utf-8") == "abc", 56);
+    expect(upload.boundaryFromContentType("multipart/form-data") == "", 57);
+    expect(upload.boundaryFromContentType("application/x-www-form-urlencoded; boundary=x") == "", 58);
+    expect(upload.boundaryFromContentType("multipart/form-data; boundary=\"" + repeat("b", 200) + "\"") == "", 59);
+    printline("upload boundary extraction ok");
+}
+
+public void checkTwoPartBody() {
+    string boundary = "AaB03x";
+    string body = uploadTestTwoParts(boundary);
+    uploadConfig cfg = new uploadConfig();
+    multipartResult result = new multipartResult();
+    upload.parseMultipartInto(result, body, boundary, cfg);
+
+    expect(result.valid, 60);
+    expect(result.error == "", 61);
+    expect(result.names.length == 2, 62);
+    expect(result.names[0] == "title", 63);
+    expect(result.names[1] == "note", 64);
+    expect(result.filenames[0] == "", 65);
+    expect(result.filenames[1] == "note.txt", 66);
+    expect(result.contentTypes[0] == "", 67);
+    expect(result.contentTypes[1] == "text/plain", 68);
+    expect(result.values[0] == "Hello", 69);
+    expect(result.values[1] == "file body", 70);
+    expect(!result.isFile[0], 71);
+    expect(result.isFile[1], 72);
+    expect(result.byteLengths[0] == 5, 73);
+    expect(result.byteLengths[1] == 9, 74);
+
+    expect(upload.fieldValue(result, "title") == "Hello", 75);
+    expect(upload.fieldValue(result, "note") == "", 76);
+    expect(upload.fileValue(result, "note") == "file body", 77);
+    expect(upload.fileValue(result, "title") == "", 78);
+    expect(upload.fileName(result, "note") == "note.txt", 79);
+    expect(upload.fileName(result, "title") == "", 80);
+    expect(upload.fieldValue(result, "missing") == "", 81);
+    expect(upload.fileValue(result, "missing") == "", 82);
+    expect(upload.fileName(result, "missing") == "", 83);
+
+    // adopt deep-copies every parallel array.
+    multipartResult copy = new multipartResult();
+    copy.adopt(result);
+    expect(copy.valid && copy.error == "", 84);
+    expect(copy.names.length == 2 && copy.names[1] == "note", 85);
+    expect(copy.isFile.length == 2 && copy.isFile[1], 86);
+    expect(copy.byteLengths.length == 2 && copy.byteLengths[1] == 9, 87);
+    printline("upload two-part parse and value access ok");
+}
+
+public void checkEscapedQuotes() {
+    string boundary = "Esc1";
+    string body = "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"say\\\"hi\"; filename=\"weird\\\"name.txt\"\r\n"
+        + "Content-Type: text/plain\r\n"
+        + "\r\n"
+        + "OK\r\n"
+        + "--" + boundary + "--\r\n";
+    uploadConfig cfg = new uploadConfig();
+    multipartResult result = new multipartResult();
+    upload.parseMultipartInto(result, body, boundary, cfg);
+    expect(result.valid, 90);
+    expect(result.names.length == 1, 91);
+    expect(result.names[0] == "say\"hi", 92);
+    expect(result.filenames[0] == "weirdname.txt", 93);
+    expect(upload.fileValue(result, "say\"hi") == "OK", 94);
+    printline("upload escaped quote parsing ok");
+}
+
+public void checkRejections() {
+    uploadConfig cfg = new uploadConfig();
+    string body = uploadTestTwoParts("Rej1");
+    multipartResult result = new multipartResult();
+
+    upload.parseMultipartInto(result, body, "", cfg);
+    expect(!result.valid && result.error == "missing boundary", 100);
+    expect(upload.multipartErrorStatus(result.error) == 400, 101);
+
+    uploadConfig small = new uploadConfig();
+    small.maxBodyBytes = 8;
+    upload.parseMultipartInto(result, body, "Rej1", small);
+    expect(!result.valid && result.error == "body too large", 102);
+    expect(upload.multipartErrorStatus(result.error) == 413, 103);
+
+    uploadConfig tinyPart = new uploadConfig();
+    tinyPart.maxPartBytes = 2;
+    upload.parseMultipartInto(result, body, "Rej1", tinyPart);
+    expect(!result.valid && result.error == "part too large", 104);
+
+    uploadConfig onePart = new uploadConfig();
+    onePart.maxParts = 1;
+    upload.parseMultipartInto(result, body, "Rej1", onePart);
+    expect(!result.valid && result.error == "too many parts", 105);
+
+    uploadConfig noFiles = new uploadConfig();
+    noFiles.maxFiles = 0;
+    upload.parseMultipartInto(result, body, "Rej1", noFiles);
+    expect(!result.valid && result.error == "too many files", 106);
+    expect(upload.multipartErrorStatus(result.error) == 413, 107);
+
+    upload.parseMultipartInto(result, "not a multipart body", "Rej1", cfg);
+    expect(!result.valid && result.error == "malformed header", 108);
+    expect(upload.multipartErrorStatus(result.error) == 400, 109);
+
+    string noName = "--Rej1\r\n"
+        + "Content-Disposition: form-data; filename=\"x.txt\"\r\n"
+        + "\r\n"
+        + "x\r\n"
+        + "--Rej1--\r\n";
+    upload.parseMultipartInto(result, noName, "Rej1", cfg);
+    expect(!result.valid && result.error == "missing name", 110);
+
+    string noDisposition = "--Rej1\r\n"
+        + "Content-Type: text/plain\r\n"
+        + "\r\n"
+        + "x\r\n"
+        + "--Rej1--\r\n";
+    upload.parseMultipartInto(result, noDisposition, "Rej1", cfg);
+    expect(!result.valid && result.error == "malformed header", 111);
+
+    // Every rejection leaves the parallel arrays empty, never partial data.
+    expect(result.names.length == 0 && result.values.length == 0, 112);
+    printline("upload rejection and status mapping ok");
+}
+
+public void checkFilenameSanitizationAndSave() {
+    string boundary = "Save1";
+    string body = "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"title\"\r\n"
+        + "\r\n"
+        + "Hello\r\n"
+        + "--" + boundary + "\r\n"
+        + "Content-Disposition: form-data; name=\"note\"; filename=\"../../evil.txt\"\r\n"
+        + "Content-Type: text/plain\r\n"
+        + "\r\n"
+        + "file body\r\n"
+        + "--" + boundary + "--\r\n";
+    uploadConfig cfg = new uploadConfig();
+    multipartResult result = new multipartResult();
+    upload.parseMultipartInto(result, body, boundary, cfg);
+    expect(result.valid, 120);
+    expect(result.filenames[1] == "evil.txt", 121);
+
+    string driveBody = "--Save1\r\n"
+        + "Content-Disposition: form-data; name=\"f\"; filename=\"C:\\windows\\evil.PNG\"\r\n"
+        + "\r\n"
+        + "x\r\n"
+        + "--Save1--\r\n";
+    multipartResult driveResult = new multipartResult();
+    upload.parseMultipartInto(driveResult, driveBody, "Save1", cfg);
+    expect(driveResult.valid, 122);
+    expect(driveResult.filenames[0] == "evil.PNG", 123);
+
+    // The self-host compiler's fs.createDir is a no-op in test binaries, so
+    // aim the write at the already-existing tests/output/ folder. The live
+    // smoke site (Rust-built server) proves uploadEnsureDir creates a fresh
+    // <siteRoot>/uploads/ directory on a real run.
+    cfg.tempDir = "output";
+    upload.saveFilePartsInto(result, "tests", cfg);
+    expect(result.savedPaths.length == 2, 124);
+    expect(result.savedPaths[0] == "", 125);
+    string saved = result.savedPaths[1];
+    expect(saved.indexOf("tests/output/upload-") == 0, 126);
+    expect(saved.indexOf("evil.txt") < 0, 127);
+    expect(saved.indexOf("..") < 0, 128);
+    expect(saved.indexOf(".txt") > 0, 129);
+    expect(fs.exists(saved), 130);
+    expect(fs.readString(saved) == "file body", 131);
+
+    // Determinism: a second parse and save produce the same names and bytes.
+    multipartResult again = new multipartResult();
+    upload.parseMultipartInto(again, body, boundary, cfg);
+    upload.saveFilePartsInto(again, "tests", cfg);
+    expect(again.valid, 132);
+    expect(again.savedPaths.length == 2 && again.savedPaths[1] == saved, 133);
+    expect(upload.fieldValue(again, "title") == "Hello", 134);
+    expect(upload.fileValue(again, "note") == "file body", 135);
+    expect(fs.readString(again.savedPaths[1]) == "file body", 136);
+    printline("upload filename sanitization, containment, save and determinism ok");
+}
+
+public void checkSiteWiring() {
+    string path = uploadTestFile("upload_site.srp",
+        "{ name: \"upload_site\", port: 18097, "
+        + "uploads: { enabled: true, max_body_bytes: 4096, max_files: 2, "
+        + "max_parts: 4, temp_dir: \"output\", max_part_bytes: 1024 } }");
+    siteConfig loaded = new siteConfig();
+    site.readInto(loaded, path);
+    expect(loaded.upload.enabled, 140);
+    expect(loaded.upload.maxBodyBytes == 4096, 141);
+    expect(loaded.upload.maxFiles == 2, 142);
+    expect(loaded.upload.maxParts == 4, 143);
+    expect(loaded.upload.tempDir == "output", 144);
+    expect(loaded.upload.maxPartBytes == 1024, 145);
+
+    siteConfig copied = new siteConfig();
+    copied.adopt(loaded);
+    expect(copied.upload.maxBodyBytes == 4096, 146);
+    expect(copied.upload.tempDir == "output", 147);
+
+    configNode absent = new configNode();
+    uploadConfig defaults = new uploadConfig();
+    upload.configureUploadsInto(defaults, absent);
+    expect(defaults.maxBodyBytes == 8192, 148);
+    printline("upload site config wiring ok");
+}
