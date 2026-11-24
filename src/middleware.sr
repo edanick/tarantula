@@ -1,0 +1,186 @@
+import * from config;
+import * from handler;
+
+mod export middleware;
+
+// Per-route middleware chains (SPEC §7.2 `middleware`, SPEC §11).
+//
+// A matched logic route may name a list of `.sr` files that run BEFORE its
+// handler. Each step is loaded and lowered by `handler.loadInto` — the same
+// reader, lowerer and FNV-1 + size cache handlers use — and interpreted by
+// `handler.executeInto` against the SAME request and response. The only stop
+// signal is the one the dialect already has: a step that calls
+// `response.send(...)` sets its `handlerProgram.responded` flag. The chain
+// then stops; no later step and no route handler runs. A step that only sets
+// a status or a header does NOT stop the chain.
+//
+// This is a bounded library over the existing handler interpreter, not a new
+// callback model: there is no `next` function, no async hook, no request
+// rewriting before routing and no exception middleware. Every count and path
+// is bounded (≤32 steps, ≤128 characters per path, the interpreter's own
+// 2000/1000-line and 64-local/64-block caps per step). All exports take or
+// return primitives and caller-owned instances; no module-global object ever
+// crosses a module boundary.
+
+class middlewareConfig {
+    public bool enabled;
+    public string[] defaultSteps;
+    public int maxSteps;
+
+    construct {
+        this.enabled = true;
+        this.defaultSteps = [];
+        this.maxSteps = 8;
+    }
+
+    // Same-module copy into a caller-owned instance. The array is rebuilt so
+    // the copy is independent on both core compilers.
+    public void adopt(middlewareConfig other) {
+        this.enabled = other.enabled;
+        this.defaultSteps = [];
+        for (int i = 0; i < other.defaultSteps.length; i++) {
+            this.defaultSteps.push(other.defaultSteps[i]);
+        }
+        this.maxSteps = other.maxSteps;
+    }
+}
+
+// Caller-owned chain: the filled programs stay with the caller; only the
+// primitive stop/count/error fields are read by dispatch.
+class middlewareChain {
+    public handlerProgram[] steps;
+    public bool answered;
+    public int executed;
+    public string error;
+
+    construct {
+        this.steps = [];
+        this.answered = false;
+        this.executed = 0;
+        this.error = "";
+    }
+
+    public void adopt(middlewareChain other) {
+        this.steps = [];
+        for (int i = 0; i < other.steps.length; i++) {
+            handlerProgram copy = new handlerProgram();
+            copy.adopt(other.steps[i]);
+            this.steps.push(copy);
+        }
+        this.answered = other.answered;
+        this.executed = other.executed;
+        this.error = other.error;
+    }
+}
+
+// A step path is a relative file name under the site root. Absolute paths,
+// drive qualifications, `..`, control characters and overlong names are
+// refused before the file is ever opened.
+private bool mwStepPathValid(string path) {
+    if (path.length < 1 || path.length > 128) { return false; }
+    if (path[0] == '/' || path[0] == '\\') { return false; }
+    for (int i = 0; i < path.length; i++) {
+        char c = path[i];
+        if (c == ':' || c == '\0' || c < ' ') { return false; }
+        if (c == '.' && i + 1 < path.length && path[i + 1] == '.') { return false; }
+    }
+    return true;
+}
+
+private bool mwContains(string[] items, string value) {
+    for (int i = 0; i < items.length; i++) {
+        if (items[i] == value) { return true; }
+    }
+    return false;
+}
+
+// Parse the top-level `middleware` object once, into a caller-owned config.
+// An absent or non-object node keeps the defaults (enabled, no default steps,
+// 8 steps). `max_steps` is floored at 1 and capped at 32; each accepted
+// `default_steps` entry is bounded to 128 characters and to at most
+// `max_steps` entries.
+public void configureMiddlewareInto(middlewareConfig cfg, configNode node) {
+    if (node.kind != "object") { return; }
+    cfg.enabled = node.field("enabled").boolValue(true);
+    int limit = node.field("max_steps").intValue(8);
+    if (limit < 1) { limit = 8; }
+    if (limit > 32) { limit = 32; }
+    cfg.maxSteps = limit;
+
+    configNode steps = node.field("default_steps");
+    if (steps.kind != "array") { return; }
+    int count = steps.vals.length;
+    if (count > cfg.maxSteps) { count = cfg.maxSteps; }
+    for (int i = 0; i < count; i++) {
+        string path = steps.vals[i].stringValue();
+        if (!mwStepPathValid(path)) { continue; }
+        cfg.defaultSteps.push(path);
+    }
+}
+
+// Site-wide default steps first, then this route's own steps. Exact duplicate
+// paths are dropped (first occurrence wins), the list is capped at maxSteps
+// (≤32), and each surviving path is loaded/lowered/cached with handler.loadInto
+// into the same cache directory handlers use. The chain starts unanswered.
+public void buildChainInto(middlewareChain chain, middlewareConfig cfg,
+                          string[] routeSteps, string siteRoot, string cacheDir) {
+    chain.steps = [];
+    chain.answered = false;
+    chain.executed = 0;
+    chain.error = "";
+    if (!cfg.enabled) { return; }
+
+    int limit = cfg.maxSteps;
+    if (limit < 1) { limit = 1; }
+    if (limit > 32) { limit = 32; }
+
+    string[] candidates = [];
+    for (int i = 0; i < cfg.defaultSteps.length && candidates.length < 256; i++) {
+        candidates.push(cfg.defaultSteps[i]);
+    }
+    for (int i = 0; i < routeSteps.length && candidates.length < 256; i++) {
+        candidates.push(routeSteps[i]);
+    }
+
+    // Deduplicate against a local string array, never by reading a field of
+    // handlerProgram (another module's class) from here: that read is a known
+    // mis-indexing landmine on the bootstrap compiler.
+    string[] accepted = [];
+    for (int i = 0; i < candidates.length; i++) {
+        if (chain.steps.length >= limit) { return; }
+        string path = candidates[i];
+        if (!mwStepPathValid(path)) {
+            if (chain.error.length == 0) { chain.error = "unsafe middleware path"; }
+            continue;
+        }
+        if (mwContains(accepted, path)) { continue; }
+        accepted.push(path);
+        handlerProgram step = new handlerProgram();
+        handler.loadInto(step, siteRoot, cacheDir, path);
+        chain.steps.push(step);
+    }
+}
+
+// Execute the steps in order. A step that sends stops the chain immediately:
+// no later step and no route handler runs. Nothing here writes a response of
+// its own, so a second `send` can never be emitted by the pipeline. Each step
+// is already bounded by the handler interpreter's 1000-line cap; the chain
+// itself is bounded to 32 steps.
+public void runChainInto(middlewareChain chain, response res, request req) {
+    chain.answered = false;
+    chain.executed = 0;
+    for (int i = 0; i < chain.steps.length; i++) {
+        if (i >= 32) { break; }
+        handlerProgram step = chain.steps[i];
+        handler.executeInto(step, res, req);
+        chain.executed++;
+        if (step.responded) {
+            chain.answered = true;
+            break;
+        }
+    }
+}
+
+public bool chainAnswered(middlewareChain chain) { return chain.answered; }
+public int chainExecuted(middlewareChain chain) { return chain.executed; }
+public string chainError(middlewareChain chain) { return chain.error; }

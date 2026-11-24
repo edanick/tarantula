@@ -7,6 +7,7 @@ import * from metrics;
 import * from response_compression;
 import * from client;
 import * from upload;
+import * from middleware;
 
 mod export site;
 
@@ -30,6 +31,10 @@ class routeConfig {
     public string upstream;
     public string[] methods;
     public bool anyMethod;
+    // Per-route middleware chain (SPEC §7.2). Paths are relative to the site
+    // root, capped at 32 entries of ≤128 characters here and re-validated by
+    // middleware.buildChainInto before any file is read.
+    public string[] middleware;
 
     construct {
         this.path = "";
@@ -39,6 +44,7 @@ class routeConfig {
         this.upstream = "";
         this.methods = [];
         this.anyMethod = false;
+        this.middleware = [];
     }
 
     private void addMethods(string packed) {
@@ -71,6 +77,16 @@ class routeConfig {
             else { this.addMethods(this.type); }
         }
         if (this.methods.length == 0) { this.anyMethod = true; }
+
+        configNode mwNode = node.field("middleware");
+        if (mwNode.kind == "array") {
+            int mwCount = mwNode.vals.length;
+            if (mwCount > 32) { mwCount = 32; }
+            for (int i = 0; i < mwCount; i++) {
+                string step = mwNode.vals[i].stringValue();
+                if (step.length > 0 && step.length <= 128) { this.middleware.push(step); }
+            }
+        }
     }
 
     public bool allows(string method) {
@@ -155,6 +171,12 @@ class siteConfig {
     // and part limits are clamped in src/upload.sr regardless of config.
     public uploadConfig upload;
 
+    // Middleware (SPEC §7.2, §11). Parsed once from the top-level `middleware`
+    // object into a typed config; dispatch copies it into a caller-owned local
+    // before handing it to middleware.buildChainInto. Named `mwConfig` so the
+    // bare `middleware.` module qualifier stays unambiguous here.
+    public middlewareConfig mwConfig;
+
     // Component discovery (SPEC 4.4, 13, 15 step 6). The optional `components`
     // object is kept as a raw config node; dispatch parses it with
     // components.configureComponentsInto. Keeping it here (instead of importing
@@ -190,6 +212,7 @@ class siteConfig {
         this.compression = new compressionConfig();
         this.client = new clientConfig();
         this.upload = new uploadConfig();
+        this.mwConfig = new middlewareConfig();
         this.componentsNode = new configNode();
     }
 
@@ -225,6 +248,9 @@ class siteConfig {
         this.compression.adopt(other.compression);
         this.client.adopt(other.client);
         this.upload.adopt(other.upload);
+        this.mwConfig.adopt(other.mwConfig);
+        // routes carries each routeConfig.middleware array with it, so the
+        // per-route chains survive this copy without a second parallel array.
         this.componentsNode = other.componentsNode;
     }
 
@@ -383,6 +409,7 @@ public void readInto(siteConfig cfg, string manifestFile) {
     response_compression.configureCompressionInto(cfg.compression, doc.field("compression"));
     client.configureClientInto(cfg.client, doc.field("client"));
     upload.configureUploadsInto(cfg.upload, doc.field("uploads"));
+    middleware.configureMiddlewareInto(cfg.mwConfig, doc.field("middleware"));
     cfg.componentsNode = doc.field("components");
     errorPages loadedPages = new errorPages();
     errors.loadPageInto(loadedPages, cfg.root, doc.field("error_pages"));

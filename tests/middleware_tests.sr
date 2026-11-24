@@ -1,0 +1,12 @@
+import * from middleware_checks;
+
+// Middleware chain suite (tests18.srp). Kept in its own binary because the
+// bootstrap compiler faults when too many modules are linked into one program.
+void main() {
+    middleware_checks.checkConfigDefaultsAndBounds();
+    middleware_checks.checkSiteWiring();
+    middleware_checks.checkBuildOrderDedupeAndCap();
+    middleware_checks.checkRunStopsAtFirstResponder();
+    middleware_checks.checkNonRespondingChainContinues();
+    printline("all middleware tests passed");
+}

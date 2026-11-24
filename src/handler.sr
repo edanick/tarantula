@@ -485,16 +485,42 @@ private void markUnsupported(handlerRuntime rt) {
     if (rt.active()) { rt.unsupported++; }
 }
 
+// The original `if (request.method == "<VERB>")` form. Kept as a separate
+// probe so the second, bounded form below can be tried without disturbing the
+// scanner when this one does not match. The `mw` prefix keeps the private name
+// unique project-wide (private names are global on the self-host compiler).
+private bool mwMethodCondition(handlerRuntime rt, handlerScanner scanner) {
+    if (scanner.readWord() != "request") { return false; }
+    if (!scanner.take('.')) { return false; }
+    if (scanner.readWord() != "method") { return false; }
+    if (!scanner.takePair('=', '=')) { return false; }
+    if (!scanner.readLiteralString()) { return false; }
+    string wanted = scanner.literalValue;
+    if (!scanner.take(')') || !scanner.take('{')) { return false; }
+    bool chosen = (rt.verb == wanted);
+    rt.pushFrame(rt.active() && chosen, true, chosen);
+    return true;
+}
+
 private void executeConditional(handlerRuntime rt, handlerScanner scanner) {
     if (!scanner.take('(')) { markUnsupported(rt); return; }
-    if (scanner.readWord() != "request") { markUnsupported(rt); return; }
-    if (!scanner.take('.')) { markUnsupported(rt); return; }
-    if (scanner.readWord() != "method") { markUnsupported(rt); return; }
-    if (!scanner.takePair('=', '=')) { markUnsupported(rt); return; }
+    int save = scanner.position();
+    if (mwMethodCondition(rt, scanner)) { return; }
+    scanner.setPosition(save);
+
+    // Second bounded form: `if (<string local> == "<literal>") { ... }`.
+    // This is what a middleware guard such as
+    // `string token = request.header("X-Token"); if (token == "") { ... }`
+    // needs. It is still whole-string equality against a literal — no general
+    // expression evaluator, no numeric comparison and no concatenation.
+    string name = scanner.readWord();
+    if (name.length == 0 || !scanner.takePair('=', '=')) { markUnsupported(rt); return; }
     if (!scanner.readLiteralString()) { markUnsupported(rt); return; }
-    string wanted = scanner.literalValue;
+    string wantedText = scanner.literalValue;
     if (!scanner.take(')') || !scanner.take('{')) { markUnsupported(rt); return; }
-    bool chosen = (rt.verb == wanted);
+    int at = rt.findLocal(name);
+    bool chosen = false;
+    if (at >= 0 && rt.kinds[at] == 1) { chosen = (rt.strs[at] == wantedText); }
     rt.pushFrame(rt.active() && chosen, true, chosen);
 }
 

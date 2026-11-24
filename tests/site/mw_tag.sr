@@ -1,0 +1,7 @@
+mod export mw_tag;
+
+// A non-terminal middleware: it annotates the response and lets the chain
+// and the route handler continue.
+public void beforeRequest() {
+    response.header("X-Mw-Tag", "tagged");
+}

@@ -1,0 +1,10 @@
+mod export mw_allow;
+
+// A terminal middleware: an empty X-Token stops the chain with 401.
+public void beforeRequest() {
+    string token = request.header("X-Token");
+    if (token == "") {
+        response.setStatus(401);
+        response.send("unauthorized");
+    }
+}

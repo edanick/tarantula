@@ -1,0 +1,308 @@
+import * from fs;
+import * from cache;
+import * from config;
+import * from http_server;
+import * from session;
+import * from handler;
+import * from middleware;
+import * from site;
+
+// Middleware-chain checks (tests18.srp). A new binary keeps the module set
+// small: the bootstrap compiler faults at startup when every concern is linked
+// into one executable. All runtime output goes under tests/output/.
+
+private string mwDir = "tests/output";
+
+private void mwExpect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private void mwPrepare() {
+    fs.createDir("tests/output");
+}
+
+private string mwRepeat(string ch, int count) {
+    string result = "";
+    for (int i = 0; i < count; i++) { result += ch; }
+    return result;
+}
+
+private void mwWrite(string name, string text) {
+    fs.writeString(mwDir + "/" + name, text);
+    cacheStore store = new cacheStore();
+    string key = handler.cacheKey(name);
+    string artifact = store.artifactPath(mwDir, key);
+    string record = store.recordPath(mwDir, key);
+    if (fs.exists(artifact)) { fs.delete(artifact); }
+    if (fs.exists(record)) { fs.delete(record); }
+}
+
+private void mwFixtures() {
+    mwPrepare();
+    mwWrite("mw_allow.sr",
+        "mod export mw_allow;\n"
+        + "public void beforeRequest() {\n"
+        + "    string token = request.header(\"X-Token\");\n"
+        + "    if (token == \"\") {\n"
+        + "        response.setStatus(401);\n"
+        + "        response.send(\"unauthorized\");\n"
+        + "    }\n"
+        + "}\n");
+    mwWrite("mw_tag.sr",
+        "mod export mw_tag;\n"
+        + "public void beforeRequest() {\n"
+        + "    response.header(\"X-Mw-Tag\", \"tagged\");\n"
+        + "}\n");
+    mwWrite("mw_silent.sr",
+        "mod export mw_silent;\n"
+        + "public void beforeRequest() {\n"
+        + "    response.setStatus(202);\n"
+        + "}\n");
+    mwWrite("mw_later.sr",
+        "mod export mw_later;\n"
+        + "public void beforeRequest() {\n"
+        + "    response.send(\"LATER\");\n"
+        + "}\n");
+    mwWrite("mw_handler.sr",
+        "mod export mw_handler;\n"
+        + "public void handle() {\n"
+        + "    response.setStatus(200);\n"
+        + "    response.send(\"secret body\");\n"
+        + "}\n");
+}
+
+private int mwStatusOf(response res) {
+    string head = res.render("");
+    int code = 0;
+    for (int i = 9; i < head.length; i++) {
+        if (i >= 12) { break; }
+        char c = head[i];
+        if (c < '0' || c > '9') { break; }
+        code = code * 10 + ((int)c - 48);
+    }
+    if (code < 100) { return 200; }
+    return code;
+}
+
+public void checkConfigDefaultsAndBounds() {
+    middlewareConfig defaults = new middlewareConfig();
+    mwExpect(defaults.enabled, 1);
+    mwExpect(defaults.maxSteps == 8, 2);
+    mwExpect(defaults.defaultSteps.length == 0, 3);
+
+    configNode absent = new configNode();
+    middlewareConfig untouched = new middlewareConfig();
+    middleware.configureMiddlewareInto(untouched, absent);
+    mwExpect(untouched.enabled && untouched.maxSteps == 8, 4);
+
+    configNode node = new configNode();
+    config.parseConfigInto(node,
+        "{ enabled: false, max_steps: 4, "
+        + "default_steps: [\"first.sr\", \"second.sr\"] }");
+    middlewareConfig cfg = new middlewareConfig();
+    middleware.configureMiddlewareInto(cfg, node);
+    mwExpect(!cfg.enabled, 5);
+    mwExpect(cfg.maxSteps == 4, 6);
+    mwExpect(cfg.defaultSteps.length == 2, 7);
+    mwExpect(cfg.defaultSteps[0] == "first.sr", 8);
+    mwExpect(cfg.defaultSteps[1] == "second.sr", 9);
+
+    config.parseConfigInto(node, "{ max_steps: 99 }");
+    middlewareConfig clamped = new middlewareConfig();
+    middleware.configureMiddlewareInto(clamped, node);
+    mwExpect(clamped.maxSteps == 32, 10);
+    config.parseConfigInto(node, "{ max_steps: 0 }");
+    middlewareConfig floored = new middlewareConfig();
+    middleware.configureMiddlewareInto(floored, node);
+    mwExpect(floored.maxSteps == 8, 11);
+
+    config.parseConfigInto(node,
+        "{ max_steps: 3, default_steps: [\"a.sr\", \"b.sr\", \"c.sr\", \"d.sr\"] }");
+    middlewareConfig capped = new middlewareConfig();
+    middleware.configureMiddlewareInto(capped, node);
+    mwExpect(capped.defaultSteps.length == 3, 12);
+    mwExpect(capped.defaultSteps[2] == "c.sr", 13);
+
+    string[] unsafe = ["../escape", "/absolute", "C:\\drive", "a/../b", mwRepeat("x", 200)];
+    for (int i = 0; i < unsafe.length; i++) {
+        config.parseConfigInto(node, "{ default_steps: [\"" + unsafe[i] + "\"] }");
+        middlewareConfig safe = new middlewareConfig();
+        middleware.configureMiddlewareInto(safe, node);
+        mwExpect(safe.defaultSteps.length == 0, 30 + i);
+    }
+
+    middlewareConfig copy = new middlewareConfig();
+    copy.adopt(cfg);
+    mwExpect(copy.enabled == cfg.enabled, 40);
+    mwExpect(copy.maxSteps == cfg.maxSteps, 41);
+    mwExpect(copy.defaultSteps.length == cfg.defaultSteps.length, 42);
+    mwExpect(copy.defaultSteps[1] == "second.sr", 43);
+    printline("middleware config defaults, parsing, bounds and adopt ok");
+}
+
+public void checkSiteWiring() {
+    mwPrepare();
+    string manifest = mwDir + "/mw_site.srp";
+    fs.writeString(manifest,
+        "{ name: \"mw_site\", port: 18098, "
+        + "middleware: { enabled: true, max_steps: 3, "
+        + "default_steps: [\"mw_tag.sr\"] }, "
+        + "routes: [ { path: \"secret\", type: \"GET\", logic: \"secret.sr\", "
+        + "middleware: [\"mw_allow.sr\", \"mw_tag.sr\"] } ] }");
+    siteConfig loaded = new siteConfig();
+    site.readInto(loaded, manifest);
+    mwExpect(loaded.mwConfig.enabled, 50);
+    mwExpect(loaded.mwConfig.maxSteps == 3, 51);
+    mwExpect(loaded.mwConfig.defaultSteps.length == 1, 52);
+    mwExpect(loaded.mwConfig.defaultSteps[0] == "mw_tag.sr", 53);
+    mwExpect(loaded.routes.length == 1, 54);
+    mwExpect(loaded.routes[0].middleware.length == 2, 55);
+    mwExpect(loaded.routes[0].middleware[0] == "mw_allow.sr", 56);
+    mwExpect(loaded.routes[0].middleware[1] == "mw_tag.sr", 57);
+
+    siteConfig copied = new siteConfig();
+    copied.adopt(loaded);
+    mwExpect(copied.mwConfig.maxSteps == 3, 58);
+    mwExpect(copied.routes[0].middleware.length == 2, 59);
+    mwExpect(copied.routes[0].middleware[1] == "mw_tag.sr", 60);
+    printline("middleware site-config wiring ok");
+}
+
+public void checkBuildOrderDedupeAndCap() {
+    mwFixtures();
+    middlewareConfig cfg = new middlewareConfig();
+    cfg.defaultSteps.push("mw_tag.sr");
+    cfg.defaultSteps.push("mw_allow.sr");
+    string[] routeSteps = ["mw_allow.sr", "mw_later.sr", "mw_handler.sr"];
+
+    middlewareChain chain = new middlewareChain();
+    middleware.buildChainInto(chain, cfg, routeSteps, mwDir, mwDir);
+    mwExpect(chain.steps.length == 4, 70);
+    mwExpect(chain.steps[0].path == mwDir + "/mw_tag.sr", 71);
+    mwExpect(chain.steps[1].path == mwDir + "/mw_allow.sr", 72);
+    mwExpect(chain.steps[2].path == mwDir + "/mw_later.sr", 73);
+    mwExpect(chain.steps[3].path == mwDir + "/mw_handler.sr", 74);
+    mwExpect(!middleware.chainAnswered(chain), 75);
+    mwExpect(middleware.chainExecuted(chain) == 0, 76);
+    mwExpect(middleware.chainError(chain) == "", 77);
+    mwExpect(chain.steps[1].source.length > 0, 78);
+
+    cacheStore store = new cacheStore();
+    string key = handler.cacheKey("mw_allow.sr");
+    mwExpect(fs.exists(store.artifactPath(mwDir, key)), 79);
+    mwExpect(fs.exists(store.recordPath(mwDir, key)), 80);
+
+    middlewareConfig cappedCfg = new middlewareConfig();
+    cappedCfg.maxSteps = 2;
+    cappedCfg.defaultSteps.push("mw_tag.sr");
+    cappedCfg.defaultSteps.push("mw_allow.sr");
+    middlewareChain cappedChain = new middlewareChain();
+    middleware.buildChainInto(cappedChain, cappedCfg, routeSteps, mwDir, mwDir);
+    mwExpect(cappedChain.steps.length == 2, 81);
+    mwExpect(cappedChain.steps[1].path == mwDir + "/mw_allow.sr", 82);
+
+    middlewareConfig disabled = new middlewareConfig();
+    disabled.enabled = false;
+    disabled.defaultSteps.push("mw_tag.sr");
+    middlewareChain skipped = new middlewareChain();
+    middleware.buildChainInto(skipped, disabled, routeSteps, mwDir, mwDir);
+    mwExpect(skipped.steps.length == 0, 83);
+
+    string[] unsafe = ["../escape.sr"];
+    middlewareChain refused = new middlewareChain();
+    middleware.buildChainInto(refused, cfg, unsafe, mwDir, mwDir);
+    mwExpect(refused.steps.length == 2, 84);
+    mwExpect(middleware.chainError(refused) == "unsafe middleware path", 85);
+
+    middlewareChain copy = new middlewareChain();
+    copy.adopt(chain);
+    mwExpect(copy.steps.length == 4, 86);
+    mwExpect(copy.steps[2].path == chain.steps[2].path, 87);
+    printline("middleware build order, dedupe, cap and cache ok");
+}
+
+public void checkRunStopsAtFirstResponder() {
+    mwFixtures();
+    middlewareConfig cfg = new middlewareConfig();
+    cfg.defaultSteps.push("mw_tag.sr");
+    string[] routeSteps = ["mw_allow.sr", "mw_later.sr"];
+    middlewareChain chain = new middlewareChain();
+    middleware.buildChainInto(chain, cfg, routeSteps, mwDir, mwDir);
+
+    session.clearAll();
+    response res = new response(-1);
+    request probe = new request("GET /secret HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    middleware.runChainInto(chain, res, probe);
+    mwExpect(middleware.chainAnswered(chain), 90);
+    mwExpect(middleware.chainExecuted(chain) == 2, 91);
+
+    // render("") carries the status line and headers; the interpreter's own
+    // lastBody records what each step sent (std render takes its body as an
+    // argument and does not read the stored private field).
+    string wire = res.render("");
+    mwExpect(mwStatusOf(res) == 401, 92);
+    mwExpect(wire.indexOf("401 OK") >= 0, 93);
+
+    // The fixture itself: run it directly so its own caller-owned program can
+    // be inspected (a step pushed into a chain is a value copy on this
+    // compiler, so its fields cannot be read back through chain.steps).
+    handlerProgram direct = new handlerProgram();
+    handler.loadInto(direct, mwDir, mwDir, "mw_allow.sr");
+    response third = new response(-1);
+    handler.executeInto(direct, third, probe);
+    mwExpect(direct.responded && direct.lastBody == "unauthorized", 94);
+    mwExpect(wire.indexOf("tagged") >= 0, 95);
+    mwExpect(chain.steps[2].lastBody == "", 96);
+
+    // A chain whose first step answers executes exactly one step.
+    middlewareConfig firstOnly = new middlewareConfig();
+    firstOnly.defaultSteps.push("mw_allow.sr");
+    string[] laterSteps = ["mw_tag.sr"];
+    middlewareChain stopped = new middlewareChain();
+    middleware.buildChainInto(stopped, firstOnly, laterSteps, mwDir, mwDir);
+    response second = new response(-1);
+    middleware.runChainInto(stopped, second, probe);
+    mwExpect(middleware.chainAnswered(stopped), 97);
+    mwExpect(middleware.chainExecuted(stopped) == 1, 98);
+    mwExpect(second.render("").indexOf("tagged") < 0, 99);
+    printline("middleware stop-on-send and executed counts ok");
+}
+
+public void checkNonRespondingChainContinues() {
+    mwFixtures();
+    middlewareConfig cfg = new middlewareConfig();
+    cfg.defaultSteps.push("mw_tag.sr");
+    string[] routeSteps = ["mw_silent.sr"];
+    middlewareChain chain = new middlewareChain();
+    middleware.buildChainInto(chain, cfg, routeSteps, mwDir, mwDir);
+
+    session.clearAll();
+    response res = new response(-1);
+    request probe = new request("GET /secret HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    middleware.runChainInto(chain, res, probe);
+    mwExpect(!middleware.chainAnswered(chain), 110);
+    mwExpect(middleware.chainExecuted(chain) == 2, 111);
+    mwExpect(mwStatusOf(res) == 202, 112);
+
+    // The caller now runs the route handler on the SAME response: the header
+    // added by the middleware survives and the handler owns the final body.
+    handlerProgram program = new handlerProgram();
+    handler.loadInto(program, mwDir, mwDir, "mw_handler.sr");
+    handler.executeInto(program, res, probe);
+    mwExpect(program.responded, 113);
+    string wire = res.render(program.lastBody);
+    mwExpect(mwStatusOf(res) == 200, 114);
+    mwExpect(wire.indexOf("secret body") >= 0, 115);
+    mwExpect(wire.indexOf("tagged") >= 0, 116);
+    mwExpect(wire.indexOf("Content-Length: 11") >= 0, 117);
+    printline("middleware non-responding chain and handler continuation ok");
+}
+
+void main() {
+    checkConfigDefaultsAndBounds();
+    checkSiteWiring();
+    checkBuildOrderDedupeAndCap();
+    checkRunStopsAtFirstResponder();
+    checkNonRespondingChainContinues();
+    printline("all middleware checks passed");
+}

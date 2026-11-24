@@ -1,0 +1,23 @@
+{
+    name: "middleware_site",
+    port: 18098,
+    public: "public",
+    middleware: {
+        enabled: true,
+        max_steps: 8
+    },
+    routes: [
+        {
+            path: "secret",
+            type: "GET",
+            logic: "secret.sr",
+            middleware: ["mw_allow.sr", "mw_tag.sr"]
+        },
+        {
+            path: "open",
+            type: "GET",
+            logic: "open.sr"
+        }
+    ],
+    output: "middleware_site.exe"
+}

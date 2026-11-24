@@ -5,6 +5,7 @@ import * from router;
 import * from assets;
 import * from session;
 import * from handler;
+import * from middleware;
 import * from security;
 import * from errors;
 import * from health;
@@ -28,6 +29,12 @@ mod export dispatch;
 private siteConfig currentSite = new siteConfig();
 private cacheStore currentCache = new cacheStore();
 private handlerProgram currentHandler = new handlerProgram();
+
+// Middleware policy (SPEC §7.2, §11). The site reader parses the top-level
+// `middleware` object into siteConfig.mwConfig; configure copies it here, and
+// routeRequest copies it into a LOCAL before any cross-module call. No module
+// singleton is ever handed to middleware.*.
+private middlewareConfig currentMiddleware = new middlewareConfig();
 
 // The client bundle is built ONCE at configure time from the cached, bounded
 // Silver -> JavaScript translation and served from this in-memory result. A
@@ -89,6 +96,12 @@ public void configure(string manifestFile) {
     siteConfig loadedSite = new siteConfig();
     site.readInto(loadedSite, manifestFile);
     currentSite.adopt(loadedSite);
+
+    // The site reader already parsed `middleware`; copy it through a local and
+    // a same-module adopt, never by passing a module global across a boundary.
+    middlewareConfig loadedMiddleware = new middlewareConfig();
+    loadedMiddleware.adopt(loadedSite.mwConfig);
+    currentMiddleware.adopt(loadedMiddleware);
 
     // Copy the policy the site reader already parsed; start a fresh counter
     // store. Both globals are filled through same-module adopt methods.
@@ -542,6 +555,26 @@ private int routeRequest(request req, response res, string clean, string rawPath
             // consulted here, with the safe static body as fallback.
             sendServerError(res, pages, localSite, localCache, req, 501);
             return statusOf(res);
+        }
+        // Middleware runs only for matched LOGIC routes, after every server
+        // preflight (session, request id, CORS/security, health, metrics,
+        // bundle, rate limit, multipart) and BEFORE the route handler. A step
+        // that sends stops the chain and this route returns immediately; a
+        // step that only sets a header/status lets the handler run as before.
+        // All arguments are locals: the policy is copied out of the module
+        // singleton, and the programs are loaded into the caller-owned chain
+        // with handler.loadInto (same lowerer and cache directory as handlers).
+        middlewareConfig mwPolicy = new middlewareConfig();
+        mwPolicy.adopt(currentMiddleware);
+        if (mwPolicy.enabled
+            && (routeFound.target.middleware.length > 0 || mwPolicy.defaultSteps.length > 0)) {
+            middlewareChain chain = new middlewareChain();
+            middleware.buildChainInto(chain, mwPolicy, routeFound.target.middleware,
+                localSite.root, localCache.serverDir);
+            if (chain.steps.length > 0) {
+                middleware.runChainInto(chain, res, req);
+                if (middleware.chainAnswered(chain)) { return statusOf(res); }
+            }
         }
         string wantedPath = handler.sourcePath(localSite.root, routeFound.target.logic);
         handlerProgram localHandler = new handlerProgram();
