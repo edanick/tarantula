@@ -8,9 +8,9 @@
 | Folder | The dialect | Status |
 |---|---|---|
 | [`core/`](<core/README.md>) | **Core Silver** — the language the dialects are written in | EXISTING — every claim verified against the repo |
-| [`server/`](<server/README.md>) | **Server dialect** — request/response, routing, `state`, sessions | PROPOSED — not implemented yet |
-| [`client/`](<client/README.md>) | **Client dialect** — Silver transpiled to JavaScript for the browser | PROPOSED — not implemented yet |
-| [`eml/`](<eml/README.md>) | **EML markup dialect** — `.eml` → HTML, with components | PROPOSED — the base EML is EXISTING, the dialect additions are not |
+| [`server/`](<server/README.md>) | **Server dialect** — request/response, routing, `state`, sessions | MIXED — the slices listed in the folder README are IMPLEMENTED; the rest stays PROPOSED |
+| [`client/`](<client/README.md>) | **Client dialect** — Silver transpiled to JavaScript for the browser | IMPLEMENTED as a bounded translator and bundle; the wider browser API stays PROPOSED |
+| [`eml/`](<eml/README.md>) | **EML markup dialect** — `.eml` → HTML, with components | MIXED — the base EML is EXISTING and the implemented dialect slices are IMPLEMENTED; conditionals, loops, slots and form controls stay PROPOSED |
 
 ---
 
@@ -22,7 +22,7 @@ comparisons first and Silver last — the `DOCS/` house order:
 ```markdown
 # <Feature title>
 
-**Status:** EXISTING / PROPOSED / OPEN — one line
+**Status:** EXISTING / IMPLEMENTED / PROPOSED / OPEN — one line
 
 <one line: what the feature is>
 
@@ -87,7 +87,8 @@ Every API item carries one:
 
 | Label | Meaning |
 |---|---|
-| **EXISTING** | Real today — the file and member are named. |
+| **EXISTING** | Real today outside `tarantula/src` — core Silver, std, or a named existing project module. |
+| **IMPLEMENTED** | Real today in `tarantula/src` — possibly a deliberately bounded slice. |
 | **PROPOSED** | Introduced by `tarantula/SPEC.md`, not implemented. |
 | **OPEN** | A spelling or shape the owner still has to approve (`SPEC.md` §16). |
 
@@ -110,6 +111,8 @@ command, and the open decisions the owner still has to make. The pages here
 document the language the specification defines.
 
 ## Still to write
+
+`05. build and run.md` is now written and current; the other two below are still unwritten.
 
 | Page | Covers |
 |---|---|

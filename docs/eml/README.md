@@ -1,14 +1,14 @@
 # EML markup dialect — the folder
 
-**Status:** MIXED — the base EML language and its API are **EXISTING**; the Tarantula dialect on top of them is **PROPOSED**, with the open points marked **OPEN**.
+**Status:** MIXED — the base EML language and its API are **EXISTING**. **IMPLEMENTED** in `src/eml_markup.sr` (with `assets.sr` and `components.sr`): the `page`/`head`/`body`/`title` emitter, `link` and `script src` elements, component markup inlining plus logic discovery, bare text content, the `import * from …;` header line, HTML escaping of text and attributes, and FNV-1 caching of the compiled page. Still **PROPOSED** or **OPEN**: conditionals, loops, slots, form controls, SVG handling, output buffering, a `meta` rule, executable `server { }` blocks and transpiled inline `script () { }` blocks.
 
 EML is the repo's markup language: `EML.md` is its specification and `silverc/std/eml.sr` is a working parser and emitter with a full API. The **dialect** is what Tarantula adds on top of it — `component`, `server`, `page`, `script`, `link`, `head`, `body`, `title` — and a compiler that turns a `.eml` file into an HTML document with a client bundle beside it (`tarantula/SPEC.md` §4.4, §13).
 
-Nothing in `tarantula/` is implemented: the project is a specification (`tarantula/SPEC.md`), and this folder is its dialect reference.
+The dialect pages below were originally written as a specification reference. The Status line above and each page's Status line now say what `tarantula/src` actually does; the design prose that follows is kept for context.
 
 The Silver **underneath** the dialect is real and is documented in the [core folder](<../core/README.md>) — a dialect is an additive layer over exactly that language, so these pages never re-document core Silver, they link to it. The two dialects an EML page meets are the [server folder](<../server/README.md>) (what a `server { }` block runs on) and the [client folder](<../client/README.md>) (what a `script { }` block and a component's `logic` file become).
 
-Every API item below carries one of three labels. **EXISTING** — real today, with the file and the exact member it was verified in. **PROPOSED** — introduced by the Tarantula specification, not implemented. **OPEN** — a spelling or shape the owner still has to approve (`tarantula/SPEC.md` §16). A label is never a guess: an EXISTING row names the source file and the member, and every EXISTING row was read out of this repository while these pages were written.
+Every API item below carries one of four labels. **EXISTING** — real today outside `tarantula/src`, with the file and exact member named. **IMPLEMENTED** — real today in `tarantula/src` (possibly a bounded slice). **PROPOSED** — introduced by the Tarantula specification, not implemented. **OPEN** — a spelling or shape the owner still has to approve (`tarantula/SPEC.md` §16). A label is never a guess: an EXISTING row names the source file and the member, and every EXISTING row was read out of this repository while these pages were written.
 
 This folder is the **EML markup dialect** part of the Tarantula dialect reference, split the way `DOCS/` splits the language reference — **one page per feature** — and re-framed against the stack Tarantula replaces. Every page shows the same example in **HTML**, **JSX** and **PHP** first, and in **Silver** last, so a reader coming from that stack sees the migration path and not only the syntax. The comparison set is fixed by `tarantula/SPEC.md` §"The comparison set": *markup and templates* are compared against **PHP templates** and **React JSX**; the one page that has no programming-language counterpart — [10. serving and urls](<10. serving and urls.md>) — is compared against **nginx** and **Apache** instead, because that is where the replaced stack puts this concern.
 
@@ -180,6 +180,8 @@ These are **language** constructs, not markup or templating ones, and the core f
 
 The replaced stack has these; the EML dialect does not — yet, or deliberately. Every row names the reason and the Silver decision, so the gap is visible rather than silent.
 
+**Current-status note:** the first two rows (text content and the file header) were decided and implemented in `src/eml_markup.sr` — bare text and the owner's import spelling. The Status line at the top of this folder is the current inventory.
+
 | The replaced stack has | Why the dialect does not | The Silver decision |
 |---|---|---|
 | **Text content** | The base grammar has no text: `block = "{" element* "}"` and `EmlNode.text` is always `""` | **OPEN** — on the critical path for the owner's own example markup (`tarantula/SPEC.md` §16.2b). The spelling is the owner's; [11](<11. text content.md>) lists the candidates. |
@@ -237,7 +239,7 @@ Every row below was verified against the real module — read out of `silverc/st
 
 ## Open questions
 
-Every item here needs an owner decision. The first five are questions this dialect raises that the specification does not settle; the rest are the ones the gap between the existing module and the dialect creates — items 7, 8, 9 and 12 are shared with the other two dialect folders, and items 13 to 16 came out of the coverage audit.
+**Settled since this table was written:** items 1, 2 and 13 were decided on 2026-11-23 (`docs/DECISIONS.md`) as **bare text** (`title { My Title }`) and the owner's `import * from name;` header spelling, both implemented in `src/eml_markup.sr`; item 3 (component `logic` is client behaviour) and item 4 (`export`) are implemented too. Item 5's `server { }` block is recognized and omitted from the HTML but is not executed. The remaining items are still awaiting an owner decision. The first five are questions this dialect raises that the specification does not settle; the rest are the ones the gap between the existing module and the dialect creates — items 7, 8, 9 and 12 are shared with the other two dialect folders, and items 13 to 16 came out of the coverage audit.
 
 | # | Question | The options | What the decision changes |
 |---|---|---|---|
