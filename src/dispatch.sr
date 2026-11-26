@@ -19,6 +19,7 @@ import * from response_compression;
 import * from client;
 import * from components;
 import * from upload;
+import * from tls_config;
 
 mod export dispatch;
 
@@ -96,6 +97,24 @@ public void configure(string manifestFile) {
     siteConfig loadedSite = new siteConfig();
     site.readInto(loadedSite, manifestFile);
     currentSite.adopt(loadedSite);
+
+    // TLS configuration is parsed and validated at startup only. There is no
+    // handshake or HTTPS listener in this build: a usable config turns the
+    // session cookie's Secure bit on and the pre-existing HSTS header stays
+    // gated on the `tls` object's presence in src/security.sr. An invalid or
+    // unreadable certificate/key is reported on stderr with a clear reason.
+    // No module singleton crosses a boundary: adopt into a local first.
+    tlsConfig parsedTls = new tlsConfig();
+    parsedTls.adopt(loadedSite.tls);
+    bool tlsUsable = tls_config.tlsConfigured(parsedTls);
+    if (parsedTls.configured) {
+        if (!tlsUsable) {
+            eprintln("tarantula: TLS configuration rejected: " + tls_config.tlsDiagnostic(parsedTls));
+        } else {
+            eprintln("tarantula: " + tls_config.tlsDiagnostic(parsedTls));
+        }
+    }
+    session.configureCookieSecurity(tlsUsable);
 
     // The site reader already parsed `middleware`; copy it through a local and
     // a same-module adopt, never by passing a module global across a boundary.

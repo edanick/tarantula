@@ -1,0 +1,172 @@
+import * from config;
+import * from fs;
+
+mod export tls_config;
+
+// TLS site configuration: PARSE AND VALIDATE ONLY (SPEC §7 `tls`, §12, §16.6).
+//
+// This module deliberately does NOT perform a TLS handshake and does NOT open
+// an HTTPS listener. A compiler-level probe (2026-11-25) found no
+// Silver-callable, cross-compiler platform TLS path:
+//   - no std/core module declares secur32/SSPI, libssl or libgnutls exports;
+//   - custom `.srp` nativeModules can name those libraries, and both compilers
+//     compile the imports, but the self-host compiler emits an MZ PE even with
+//     `--os linux` (only silverc-rs produced an ELF importing libssl.so.3), and
+//     std `loader` is Windows-only, so no Linux TLS path exists on both cores;
+//   - Schannel would additionally require CERT_CONTEXT / SCHANNEL_CRED /
+//     SecBuffer pointer plumbing with no existing Silver code to build on.
+// The core projects are untouched by this module.
+//
+// What IS honest and implemented here: read the `tls` object from the site
+// manifest, bound every value, resolve the certificate and key paths against
+// the site root, and check that both files exist and are readable. Diagnostics
+// name the offending path; no path, key material or secret is ever put in a
+// response. `security.sr` still emits HSTS when the object is present, and
+// `session.sr` sets `Secure` only when this module reports a usable config.
+//
+// Caller-owned shape, as everywhere else in this project: `configureTlsInto`
+// fills a `tlsConfig` made by the caller, `adopt` copies one caller-owned
+// instance into another in the same module, and every exported accessor takes
+// a primitive or a caller-owned instance. No cross-module class return and no
+// module global crosses a boundary. Every helper name is prefixed `tls`
+// because private names are global on the self-host compiler.
+
+class tlsConfig {
+    public bool configured;
+    public bool enabled;
+    public bool valid;
+    public bool redirectHttp;
+    public string certPath;
+    public string keyPath;
+    public string minVersion;
+
+    construct {
+        this.configured = false;
+        this.enabled = false;
+        this.valid = false;
+        this.redirectHttp = false;
+        this.certPath = "";
+        this.keyPath = "";
+        this.minVersion = "";
+    }
+
+    public void adopt(tlsConfig other) {
+        this.configured = other.configured;
+        this.enabled = other.enabled;
+        this.valid = other.valid;
+        this.redirectHttp = other.redirectHttp;
+        this.certPath = other.certPath;
+        this.keyPath = other.keyPath;
+        this.minVersion = other.minVersion;
+    }
+}
+
+private int tlsPathMaxChars() {
+    return 512;
+}
+
+private int tlsVersionMaxChars() {
+    return 32;
+}
+
+private bool tlsPathSafe(string path) {
+    if (path.length < 1 || path.length > tlsPathMaxChars()) { return false; }
+    for (int i = 0; i < path.length; i++) {
+        int c = int(path[i]);
+        if (c < 32 || c == 127) { return false; }
+    }
+    return true;
+}
+
+private bool tlsAbsolute(string path) {
+    if (path.length < 1) { return false; }
+    if (path[0] == '/' || path[0] == '\\') { return true; }
+    if (path.length > 1 && path[1] == ':') { return true; }
+    return false;
+}
+
+private string tlsJoin(string root, string relative) {
+    if (relative.length == 0) { return ""; }
+    if (tlsAbsolute(relative)) { return relative; }
+    string base = root;
+    if (base.length == 0) { base = "."; }
+    string tail = base.substr(base.length - 1);
+    if (tail == "/" || tail == "\\") { return base + relative; }
+    return base + "/" + relative;
+}
+
+private bool tlsReadable(string path) {
+    if (path.length == 0 || !tlsPathSafe(path)) { return false; }
+    if (!fs.exists(path)) { return false; }
+    // `fs.file.size` is absent from the Rust std; `fs.read` exists on both.
+    // Guard the materialization with the byte length, as errors.readBounded
+    // does, so an unreadable path is a value (false), never an exception.
+    byte[] raw = fs.read(path);
+    return raw.length > 0;
+}
+
+private string tlsField(configNode node, string first, string second) {
+    string value = node.field(first).stringValue();
+    if (value.length > 0) { return value; }
+    return node.field(second).stringValue();
+}
+
+// Parses the `tls` object into a caller-owned config and validates the two
+// files. A missing object leaves the default (unconfigured) instance alone.
+public void configureTlsInto(tlsConfig cfg, configNode node, string siteRoot) {
+    if (node.kind != "object") { return; }
+    cfg.configured = true;
+    cfg.enabled = node.field("enabled").boolValue(true);
+    cfg.redirectHttp = node.field("redirect_http").boolValue(false);
+
+    string min = tlsField(node, "min_version", "minVersion");
+    if (min.length > tlsVersionMaxChars()) { min = min.substr(0, tlsVersionMaxChars()); }
+    cfg.minVersion = min;
+
+    if (!cfg.enabled) { return; }
+    string cert = tlsField(node, "certificate", "cert_path");
+    string key = tlsField(node, "key", "key_path");
+    if (!tlsPathSafe(cert) || !tlsPathSafe(key)) { return; }
+    cfg.certPath = tlsJoin(siteRoot, cert);
+    cfg.keyPath = tlsJoin(siteRoot, key);
+    cfg.valid = tlsReadable(cfg.certPath) && tlsReadable(cfg.keyPath);
+}
+
+// True only when a `tls` object is present, enabled AND its certificate/key
+// files are readable. An invalid config never claims TLS is usable.
+public bool tlsConfigured(tlsConfig cfg) {
+    return cfg.configured && cfg.enabled && cfg.valid;
+}
+
+public bool tlsValid(tlsConfig cfg) {
+    return cfg.valid;
+}
+
+public string tlsCertPath(tlsConfig cfg) {
+    return cfg.certPath;
+}
+
+public string tlsKeyPath(tlsConfig cfg) {
+    return cfg.keyPath;
+}
+
+public bool tlsRedirectHttp(tlsConfig cfg) {
+    return cfg.redirectHttp && cfg.configured && cfg.enabled;
+}
+
+public string tlsMinVersion(tlsConfig cfg) {
+    return cfg.minVersion;
+}
+
+// A short, clear startup diagnostic. Never includes file contents.
+public string tlsDiagnostic(tlsConfig cfg) {
+    if (!cfg.configured) { return "tls object is absent"; }
+    if (!cfg.enabled) { return "tls object has enabled: false"; }
+    if (cfg.certPath.length == 0) { return "tls certificate/cert_path is missing"; }
+    if (cfg.keyPath.length == 0) { return "tls key/key_path is missing"; }
+    if (!fs.exists(cfg.certPath)) { return "tls certificate file not found: " + cfg.certPath; }
+    if (!fs.exists(cfg.keyPath)) { return "tls key file not found: " + cfg.keyPath; }
+    if (!tlsReadable(cfg.certPath)) { return "tls certificate file is unreadable or empty: " + cfg.certPath; }
+    if (!tlsReadable(cfg.keyPath)) { return "tls key file is unreadable or empty: " + cfg.keyPath; }
+    return "tls certificate and key parsed; no handshake or listener exists in this build";
+}

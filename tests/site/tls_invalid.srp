@@ -1,0 +1,13 @@
+{
+    name: "tls_invalid_smoke_site",
+    domain: "tls-invalid",
+    port: 18100,
+    public: "public",
+    auto_serve_eml: true,
+    tls: {
+        enabled: true,
+        certificate: "certs/does_not_exist.crt",
+        key: "certs/smoke.key"
+    },
+    output: "tls_invalid_smoke.exe"
+}

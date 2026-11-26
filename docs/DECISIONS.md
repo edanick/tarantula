@@ -25,10 +25,12 @@ The owner settled these on 2026-11-23. They supersede the proposals in
 | §11 — uploads | **A bounded, text-only multipart parser with server-generated temp files.** The `uploads` site block carries `enabled`, `max_body_bytes`, `max_files`, `max_parts`, `temp_dir` and `max_part_bytes`; `src/upload.sr` parses parts into caller-owned parallel arrays and rejects with short fixed errors (413 for size/count overflow, 400 for malformed), and `src/dispatch.sr` pre-parses before routing, saving file parts under `<siteRoot>/<tempDir>/`. The client filename is a sanitized label only; the stored name is `upload-<index>-<fnv1>.<ext>`. `request.form(name)` prefers the FILE part's text (FIELD next, urlencoded fallback). The transport reads one 8192-byte chunk and Silver strings drop NUL, so the body/part limits are clamped to 8192 and `fileValue` is TEXT only — no large-file or arbitrary-binary claim, no continuation read, no core std change. | `src/upload.sr` → `configureUploadsInto`/`boundaryFromContentType`/`parseMultipartInto`/`fieldValue`/`fileValue`/`fileName`/`saveFilePartsInto`/`multipartErrorStatus`; `src/site.sr` → `readInto`/`adopt`; `src/handler.sr` → `executeInto` value resolution; `src/dispatch.sr` → `routeRequest` |
 | §7.2 / §11 — middleware | **A bounded per-route chain over the existing handler interpreter.** A top-level `middleware` object carries `enabled`, `default_steps` and `max_steps` (≤32); a route carries its own `middleware` array. `src/middleware.sr` concatenates site-default then route steps, drops exact duplicates (first wins), caps the chain, loads each file with `handler.loadInto` into the same cache directory as handlers and interprets it with `handler.executeInto` against the same request/response. The first step whose `handlerProgram.responded` is set stops the chain and the route handler does not run; a status/header-only step is non-terminal. The interpreter gained one bounded condition form, `if (<string local> == "<literal>")`, for header guards. No `next` callback, async hook, request rewriting before routing, exception middleware or general expression evaluator. | `src/middleware.sr` → `configureMiddlewareInto`/`buildChainInto`/`runChainInto`/`chainAnswered`/`chainExecuted`/`chainError`; `src/site.sr` → `readInto`/`adopt`/`routeConfig.fromNode`; `src/handler.sr` → `executeConditional`; `src/dispatch.sr` → `configure`/`routeRequest` |
 | §4.4 / §13 / 15 step 6 — components | **Auto-discovered component logic joins the one client bundle.** `src/eml_markup.sr` already inlines a component's markup into the HTML and collects its `logic` value; `src/components.sr` scans the site root's `.eml` files once at startup, deduplicates logic paths (first occurrence wins, pages visited in sorted filename order) and hands them to `client.buildBundleExtraInto` as extra sources appended after `client.sources`. Unsafe (`..`, absolute, drive, long) paths are refused; bounds are 256 entries, 256 KiB per page, 512 components, 128 chars per path. Names are derived from the logic stem because `emlResult` carries paths only. The optional `components` block can disable or cap discovery; the bundle is byte-identical when no components exist. No properties, typed slots, events, shadow DOM, tree shaking, source maps or file watching. | `src/components.sr` - `configureComponentsInto`/`discoverInto`/`componentLogicPaths`/`componentCount`; `src/client.sr` - `buildBundleExtraInto`; `src/site.sr` - `readInto`/`adopt`; `src/dispatch.sr` - `configure` |
+| §12 / §15 step 7 / §16.6 — TLS / HTTPS | **Honest partial slice only: parse and validate the site's `tls` config, keep HSTS, set `Secure` on the session cookie — no handshake, no HTTPS listener.** A compile probe on both compilers found no Silver-callable, cross-platform TLS path (no secur32/SSPI or libssl module; custom `nativeModules` compile on both, but the self-host compiler emits an MZ PE even with `--os linux`, only `silverc-rs` produced an ELF importing `libssl.so.3`, `std/loader` is Windows-only, and Schannel would need unproven CERT_CONTEXT/SCHANNEL_CRED/SecBuffer pointer plumbing). Core projects untouched; no fake TLS markers. | `src/tls_config.sr` → `configureTlsInto`/`tlsConfigured`/`tlsValid`/`tlsDiagnostic`; `src/site.sr` → `readInto`/`adopt`; `src/dispatch.sr` → `configure`; `src/session.sr` → `configureCookieSecurity`/`beginSecure`; `src/security.sr` (existing HSTS) |
 | 4.3 / 13 / 15 step 5 - client dialect | **Proposal A - Tarantula owns a bounded Silver -> JavaScript front-end; the separate `transpiler/` project is untouched.** A `client` site block lists at most 32 relative `.sr` sources plus `bundle_path` and `minify`. `src/client.sr` translates an exact line subset (module/import skips, typed functions, literal declarations/assignments, `++`, `+= <integer>`, `return;`, `printline`, `if`/`else`/`}`, and `document.getById("<id>").text = <value>;`); every other line is skipped and counted, never silently miscompiled. Sources are cached by FNV-1 + size, concatenated in config order with one `\n`, minified outside string literals only, and built once at startup. `dispatch` serves the in-memory result at `bundle_path` with `application/javascript`, an FNV-1 `ETag`, `Cache-Control: public, max-age=0`, `If-None-Match`/`304`, the normal headers/request id/logging, and **no rate limiting**. No file watching, no graph/tree shaking, no source maps, no classes, loops, closures or expression evaluator. | `src/client.sr` - `configureClientInto`/`buildBundleInto`/`bundleContentType`/`bundleEtag`; `src/site.sr` - `readInto`/`adopt`; `src/dispatch.sr` - `configure`/`routeRequest`/`answerBundle` |
 The rest of §16 stays open and unimplemented. In particular: the bytecode tier
-and TLS are **not** part of this slice, and only the
-error-handling part of §11 listed in the table above is implemented. The
+and a TLS **handshake/listener** are **not** part of this slice; only the
+configuration/validation half of TLS is (row §12 / §15 step 7 / §16.6 above).
+Only the error-handling part of §11 listed in the table above is implemented. The
 `state` keyword is implemented with the
 bounded subset documented in [the state page](<server/06. state.md>): typed
 `int`/`string`/`bool` slots, one per session, with literal initializers and
@@ -54,9 +56,13 @@ counter store enforced before routing, with `429` and `Retry-After` on excess
 requests; its counters are in memory and per process only. Request ids are now
 implemented too: a generated or safely adopted 32-hex id on every response and
 one bounded `<id> <method> <path> <status> <durationMs>ms` line per request,
-on every exit path including preflights. The `tls` key remains a **configuration
-flag only**: HSTS is emitted when it is present, but there is no TLS listener,
-certificate load or handshake. Health checks are now implemented too: two
+on every exit path including preflights. The `tls` key is now **parsed,
+bounds-checked and validated**: certificate/key paths are resolved against the
+site root and must exist and be readable, a startup diagnostic names a bad
+path, and a usable config sets `Secure` on the session cookie. HSTS is still
+emitted when the object is present. There is **no TLS listener, certificate
+load into a TLS provider or handshake**, so the site still serves plain HTTP on
+`port`; §16.6 records why. Health checks are now implemented too: two
 server-owned probes answered before rate limiting and routing, with security
 headers, a request id, a no-store cache policy and one access line each; they
 are deliberately not rate-limited. Metrics are now implemented too: a bounded
@@ -106,9 +112,14 @@ These are not owner decisions; they are facts a reader needs to know.
   independent random bytes on both core compilers. Without this workaround a
   128-bit id had only 16 bits of entropy.
 - **Session cookie policy:** `HttpOnly` + `SameSite=Lax`, issued only when a
-  session is first created; `Path=/`. `Secure` is left off while the server
-  serves local HTTP. Expiry uses `time.now()` (platform monotonic clock) and
-  defaults to 30 minutes.
+  session is first created; `Path=/`. `Secure` is left off by default while the
+  server serves local HTTP; `dispatch.configure` turns it on only when
+  `tls_config` reports a present, enabled and readable `tls` config. The bit
+  lives in a small global instance (`sessionCookiePolicy`) and is changed
+  through a method, because a primitive module global cannot be assigned.
+  `beginWithCookie` keeps its signature and reads that policy; `beginSecure`
+  takes an explicit bool for tests. Expiry uses `time.now()` (platform
+  monotonic clock) and defaults to 30 minutes.
 - **First access uses absent-vs-default probes.** `state.stateInt`/`StateString`/`StateBool`
   cannot tell a stored `0`, `""` or `false` from an unwritten slot using the
   plain `getValue*` functions, so `src/session.sr` exposes three tiny
@@ -124,10 +135,12 @@ These are not owner decisions; they are facts a reader needs to know.
   checks, `tests6.srp` holds the request-value checks and `tests7.srp` holds
   the security/CORS checks, so that the module set stays small; the first
   three manifests are unchanged. `tests9.srp` holds the rate-limit checks, `tests10.srp` holds the tracing checks, including a fresh nested log directory, `tests11.srp` holds the health checks, `tests12.srp` holds the metrics checks, `tests13.srp` holds the byte-range checks, `tests14.srp` holds the compression checks and `tests15.srp` holds the client-dialect checks. The Rust bootstrap compiler currently cannot resolve project
-  modules from a `tests/` entry (it fails on all sixteen manifests, including the
+  modules from a `tests/` entry (it fails on the test manifests, including the
   pre-existing three), so these suites are compiled and run with the
   self-hosted compiler only. The server itself builds with both. `tests16.srp`
-  holds the component registry/discovery and extra-source checks.
+  holds the component registry/discovery and extra-source checks; `tests18.srp`
+  holds the middleware checks; `tests19.srp` holds the TLS config validation
+  and Secure-cookie checks.
 - **Security and CORS cross no module boundary badly.** `security.sr` exports
   only `applyInto` and `handlePreflightInto`, each taking a caller-owned
   `response` and `siteConfig` plus primitive strings. `dispatch.handle` copies
@@ -330,6 +343,34 @@ These are not owner decisions; they are facts a reader needs to know.
   unconditionally. `executeConditional` now also accepts
   `if (<string local> == "<literal>")`; the original method form is untouched
   and tried first. This is not a general expression evaluator.
+- **The TLS probe failed, so no handshake is claimed (§16.6).** A scratch
+  `.srp` declared `secur32.dll` and `libssl.so.3` through `nativeModules`; both
+  core compilers compiled calls to `AcquireCredentialsHandleW`,
+  `InitializeSecurityContextW`, `AcceptSecurityContext`, `DecryptMessage`,
+  `EncryptMessage`, `QueryContextAttributesW`, `TLS_server_method`,
+  `SSL_CTX_new`, `SSL_accept`, `SSL_read` and `SSL_write`, and both Windows
+  outputs carry those import names. But `silverc-rs --os linux` produced a real
+  ELF importing `libssl.so.3`, while the self-host compiler produced an MZ PE
+  even with `--os linux` (reproduced on a trivial `hello.sr`), and `std/loader`
+  is Windows-only. There is no Silver-callable SSPI/Schannel certificate setup
+  (PFX import, CERT_CONTEXT, SCHANNEL_CRED, SecBufferDesc) in any core module.
+  Nothing in this slice emits a fake `Content-Encoding`-style TLS marker, and
+  no core file was changed to make the probe pass.
+- **TLS config crosses no module boundary badly.** `src/tls_config.sr` exposes
+  only `tlsConfig` (filled by `configureTlsInto`, copied by its own `adopt`)
+  plus primitives and caller-owned instances; `site.readInto` fills a local
+  field, `dispatch.configure` adopts it into another local before reading it,
+  and `session.configureCookieSecurity` takes only a bool. Every private
+  helper is prefixed `tls` (`tlsPathSafe`, `tlsPathMaxChars`, `tlsJoin`,
+  `tlsReadable`, `tlsAbsolute`, `tlsField`, `tlsVersionMaxChars`) because
+  private names are global on the self-host compiler.
+- **Certificate paths are readable files, not certificates.** The
+  validator checks existence and non-empty content through portable `fs.exists`
+  + `fs.read` (the same guard `errors.readBounded` uses, because `fs.file.size`
+  is missing from the Rust std). It does **not** parse PEM/DER, verify a key,
+  or load anything into a TLS provider — there is no provider to load into.
+  The smoke fixtures under `tests/site/certs/` are plain readable placeholders
+  and are explicitly not usable certificates.
 - **`render("")` carries no stored body.** std `response.render(body)` renders
   its argument, so unit tests check status/headers via `render("")` and read a
   step's sent body from its caller-owned `handlerProgram.lastBody`. On the

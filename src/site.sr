@@ -8,6 +8,7 @@ import * from response_compression;
 import * from client;
 import * from upload;
 import * from middleware;
+import * from tls_config;
 
 mod export site;
 
@@ -124,6 +125,12 @@ class siteConfig {
     public bool corsEnabled;
     public bool tlsConfigured;
 
+    // TLS (SPEC §7 `tls`, §12, §16.6). Parsed and validated once here by
+    // src/tls_config.sr. `tlsConfigured` above is the pre-existing presence
+    // flag that gates HSTS; this typed config carries the bounded paths and
+    // the readability verdict. No handshake or listener is implemented.
+    public tlsConfig tls;
+
     // Error handling (SPEC §11). `error_pages` maps a status-code string to a
     // file path; the loader fills caller-owned parallel arrays once at config
     // time. `error_route` is the optional site path of a 5xx handler — parsed
@@ -203,6 +210,7 @@ class siteConfig {
         this.corsCredentials = false;
         this.corsEnabled = false;
         this.tlsConfigured = false;
+        this.tls = new tlsConfig();
         this.errorPageData = new errorPages();
         this.errorRoute = "";
         this.rateLimit = new rateLimitConfig();
@@ -239,6 +247,7 @@ class siteConfig {
         this.corsCredentials = other.corsCredentials;
         this.corsEnabled = other.corsEnabled;
         this.tlsConfigured = other.tlsConfigured;
+        this.tls.adopt(other.tls);
         this.errorPageData.adopt(other.errorPageData);
         this.errorRoute = other.errorRoute;
         this.rateLimit.adopt(other.rateLimit);
@@ -391,9 +400,11 @@ public void readInto(siteConfig cfg, string manifestFile) {
     cfg.ranges = doc.field("ranges").boolValue(true);
 
     // Security and CORS are opt-in configuration; absent keys leave the
-    // parallel arrays empty. `tls` is a flag only: HSTS is emitted when the
-    // object is present, but this slice starts no TLS listener.
+    // parallel arrays empty. `tls` is parsed and its certificate/key files are
+    // checked by src/tls_config.sr; the presence flag still gates HSTS, but
+    // no TLS listener or handshake is implemented in this build.
     cfg.tlsConfigured = doc.field("tls").kind == "object";
+    tls_config.configureTlsInto(cfg.tls, doc.field("tls"), cfg.root);
     readSecurityHeaders(cfg, doc.field("security_headers"));
     readCors(cfg, doc.field("cors"));
 

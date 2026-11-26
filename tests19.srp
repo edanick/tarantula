@@ -1,0 +1,6 @@
+{
+    name: "tarantula_tests_tls_config",
+    entry: "tests/tls_config_tests.sr",
+    sources: [ "src", "tests" ],
+    output: "build/tls_config_tests.exe"
+}

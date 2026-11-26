@@ -1,0 +1,15 @@
+{
+    name: "tls_smoke_site",
+    domain: "tls-smoke",
+    port: 18099,
+    public: "public",
+    auto_serve_eml: true,
+    tls: {
+        enabled: true,
+        certificate: "certs/smoke.crt",
+        key: "certs/smoke.key",
+        redirect_http: true,
+        min_version: "TLSv1.2"
+    },
+    output: "tls_smoke.exe"
+}

@@ -1,0 +1,136 @@
+import * from config;
+import * from tls_config;
+import * from session;
+import * from http_server;
+
+// TLS configuration parsing/validation and the Secure cookie bit. This suite
+// deliberately proves ONLY the honest slice: a readable cert/key pair is
+// accepted, missing/unreadable paths are rejected with a diagnostic, and a
+// configured TLS site issues a Secure session cookie. No handshake is tested
+// because none exists (docs/DECISIONS.md §16.6 probe).
+
+private void expect(bool condition, int code) {
+    if (!condition) { exit(code); }
+}
+
+private string siteRoot() {
+    return "tests/site";
+}
+
+public void checkTlsConfigParsing() {
+    configNode doc = config.parseConfigText(
+        "{ tls: { certificate: \"certs/smoke.crt\", key: \"certs/smoke.key\" } }");
+    tlsConfig cfg = new tlsConfig();
+    tls_config.configureTlsInto(cfg, doc.field("tls"), siteRoot());
+
+    expect(cfg.configured, 700);
+    expect(cfg.enabled, 701);
+    expect(tls_config.tlsValid(cfg), 702);
+    expect(tls_config.tlsConfigured(cfg), 703);
+    expect(tls_config.tlsCertPath(cfg) == "tests/site/certs/smoke.crt", 704);
+    expect(tls_config.tlsKeyPath(cfg) == "tests/site/certs/smoke.key", 705);
+    expect(!tls_config.tlsRedirectHttp(cfg), 706);
+    expect(tls_config.tlsMinVersion(cfg) == "", 707);
+
+    // adopt() is what dispatch and the site reader use to copy a config into a
+    // caller-owned local: every field must survive it.
+    tlsConfig adopted = new tlsConfig();
+    adopted.adopt(cfg);
+    expect(tls_config.tlsConfigured(adopted), 708);
+    expect(tls_config.tlsCertPath(adopted) == tls_config.tlsCertPath(cfg), 709);
+
+    configNode none = config.parseConfigText("{ domain: \"plain.example\" }");
+    tlsConfig empty = new tlsConfig();
+    tls_config.configureTlsInto(empty, none.field("tls"), siteRoot());
+    expect(!empty.configured, 710);
+    expect(!tls_config.tlsConfigured(empty), 711);
+    expect(tls_config.tlsCertPath(empty) == "", 712);
+    expect(tls_config.tlsKeyPath(empty) == "", 713);
+    printline("TLS config parsing checks ok");
+}
+
+public void checkTlsConfigValidation() {
+    configNode doc = config.parseConfigText(
+        "{ tls: { enabled: true, redirect_http: true, min_version: \"TLSv1.2\", "
+        + "cert_path: \"certs/smoke.crt\", key_path: \"certs/smoke.key\" } }");
+    tlsConfig cfg = new tlsConfig();
+    tls_config.configureTlsInto(cfg, doc.field("tls"), siteRoot());
+    expect(tls_config.tlsConfigured(cfg), 720);
+    expect(tls_config.tlsRedirectHttp(cfg), 721);
+    expect(tls_config.tlsMinVersion(cfg) == "TLSv1.2", 722);
+
+    // A missing certificate is rejected by name, and the config never claims
+    // to be usable.
+    configNode missing = config.parseConfigText(
+        "{ tls: { certificate: \"certs/does_not_exist.crt\", key: \"certs/smoke.key\" } }");
+    tlsConfig bad = new tlsConfig();
+    tls_config.configureTlsInto(bad, missing.field("tls"), siteRoot());
+    expect(!tls_config.tlsValid(bad), 723);
+    expect(!tls_config.tlsConfigured(bad), 724);
+    string diagnostic = tls_config.tlsDiagnostic(bad);
+    expect(diagnostic.contains("not found"), 725);
+    expect(diagnostic.contains("certs/does_not_exist.crt"), 726);
+
+    // A missing key is rejected too.
+    configNode noKey = config.parseConfigText(
+        "{ tls: { certificate: \"certs/smoke.crt\", key: \"certs/no_key.pem\" } }");
+    tlsConfig keyBad = new tlsConfig();
+    tls_config.configureTlsInto(keyBad, noKey.field("tls"), siteRoot());
+    expect(!tls_config.tlsValid(keyBad), 727);
+    expect(tls_config.tlsDiagnostic(keyBad).contains("not found"), 728);
+
+    // An absent path is a missing-path diagnostic, not an empty reason.
+    configNode noPaths = config.parseConfigText("{ tls: { enabled: true } }");
+    tlsConfig pathless = new tlsConfig();
+    tls_config.configureTlsInto(pathless, noPaths.field("tls"), siteRoot());
+    expect(!tls_config.tlsValid(pathless), 729);
+    expect(tls_config.tlsDiagnostic(pathless).contains("missing"), 730);
+
+    // Disabled means "not configured for use" even though the object exists.
+    configNode off = config.parseConfigText(
+        "{ tls: { enabled: false, certificate: \"certs/smoke.crt\", key: \"certs/smoke.key\" } }");
+    tlsConfig disabled = new tlsConfig();
+    tls_config.configureTlsInto(disabled, off.field("tls"), siteRoot());
+    expect(disabled.configured, 731);
+    expect(!tls_config.tlsConfigured(disabled), 732);
+    expect(tls_config.tlsDiagnostic(disabled).contains("enabled: false"), 733);
+    printline("TLS config validation checks ok");
+}
+
+public void checkSecureCookie() {
+    session.clearAll();
+    session.configureCookieSecurity(false);
+    response plain = new response(-1);
+    session.beginSecure(plain, "", false);
+    string plainCookie = session.lastCookieHeader();
+    expect(plainCookie.contains("sid="), 740);
+    expect(plainCookie.contains("Path=/"), 741);
+    expect(plainCookie.contains("HttpOnly"), 742);
+    expect(plainCookie.contains("SameSite=Lax"), 743);
+    expect(!plainCookie.contains("Secure"), 744);
+    string plainRendered = plain.render("");
+    expect(plainRendered.toLower().contains("set-cookie: sid="), 745);
+    expect(!plainRendered.toLower().contains("secure"), 746);
+
+    session.clearAll();
+    response secured = new response(-1);
+    session.beginSecure(secured, "", true);
+    string secureCookie = session.lastCookieHeader();
+    expect(secureCookie.contains("sid="), 747);
+    expect(secureCookie.contains("; Secure"), 748);
+    expect(secureCookie.contains("HttpOnly") && secureCookie.contains("SameSite=Lax"), 749);
+    string secureRendered = secured.render("");
+    expect(secureRendered.toLower().contains("set-cookie: sid="), 750);
+    expect(secureRendered.toLower().contains("; secure"), 751);
+
+    // The startup policy used by dispatch.configure: an existing caller of
+    // beginWithCookie picks up Secure without changing its signature.
+    session.clearAll();
+    session.configureCookieSecurity(true);
+    response viaPolicy = new response(-1);
+    session.beginWithCookie(viaPolicy, "");
+    expect(session.lastCookieHeader().contains("; Secure"), 752);
+    session.configureCookieSecurity(false);
+    session.clearAll();
+    printline("Secure cookie checks ok");
+}

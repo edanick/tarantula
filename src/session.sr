@@ -227,27 +227,53 @@ class sessionContext {
     }
 }
 
+// Cookie security policy (SPEC §12). A primitive global cannot be assigned,
+// so the one `Secure` bit lives in a small global instance and is changed
+// through a method (the handler-counter pattern in src/handler.sr). The
+// default is false: an unconfigured site serves plain HTTP for local testing.
+// dispatch.configure turns it on only when src/tls_config.sr reports a valid
+// TLS configuration.
+class sessionCookiePolicy {
+    public bool secure;
+
+    construct {
+        this.secure = false;
+    }
+
+    public void set(bool value) {
+        this.secure = value;
+    }
+}
+
 private sessionStore theStore = new sessionStore();
 private sessionContext theContext = new sessionContext();
+private sessionCookiePolicy cookiePolicy = new sessionCookiePolicy();
 
 private sessionData currentSession() {
     return theStore.find(theContext.id);
 }
 
-private void emitCookie(response res, sessionData forSession, int maxAge) {
+private void emitCookie(response res, sessionData forSession, int maxAge, bool secure) {
     cookie issued = new cookie(theStore.cookieName, forSession.id);
     issued.setPath("/");
     issued.setHttpOnly(true);
     issued.setSameSite("Lax");
+    if (secure) { issued.setSecure(true); }
     if (maxAge >= 0) { issued.setMaxAge(maxAge); }
     string text = issued.serialize();
     res.header("Set-Cookie", text);
     theStore.lastSetCookie = text;
 }
 
-// Explicit-cookie form: the real handler uses `begin`, tests use this one to
-// simulate a returning browser without standing up a listener.
-public void beginWithCookie(response res, string cookieHeader) {
+// Called once at startup by dispatch.configure. Never changes an existing
+// caller's behaviour unless a valid TLS configuration was actually parsed.
+public void configureCookieSecurity(bool secure) {
+    cookiePolicy.set(secure);
+}
+
+// Explicit-cookie form with an explicit Secure decision. Tests use this to
+// exercise both cookie shapes without standing up a listener or a manifest.
+public void beginSecure(response res, string cookieHeader, bool secure) {
     float64 now = time.now();
     theStore.lastSetCookie = "";
     theStore.prune(now);
@@ -264,7 +290,15 @@ public void beginWithCookie(response res, string cookieHeader) {
         fresh = true;
     }
     theContext.adopt(current);
-    if (fresh) { emitCookie(res, current, -1); }
+    if (fresh) { emitCookie(res, current, -1, secure); }
+}
+
+// Explicit-cookie form: the real handler uses `begin`, tests use this one to
+// simulate a returning browser without standing up a listener. The Secure bit
+// comes from the startup policy, so existing callers keep their old behaviour
+// when TLS is not configured.
+public void beginWithCookie(response res, string cookieHeader) {
+    beginSecure(res, cookieHeader, cookiePolicy.secure);
 }
 
 // Call once per request, before the response is sent. Reads the Cookie header
@@ -369,7 +403,7 @@ public void destroy(response res) {
     string id = theContext.id;
     if (id.length > 0) { theStore.remove(id); }
     theContext.clear();
-    emitCookie(res, theContext, 0);
+    emitCookie(res, theContext, 0, cookiePolicy.secure);
 }
 
 // Clears the store and the current context. Used by tests and by a server

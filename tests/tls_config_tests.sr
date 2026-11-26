@@ -1,0 +1,10 @@
+import * from tls_config_checks;
+
+// TLS config checks live in their own binary (tests19.srp): the bootstrap
+// compiler faults when too many concerns are linked into one executable.
+void main() {
+    tls_config_checks.checkTlsConfigParsing();
+    tls_config_checks.checkTlsConfigValidation();
+    tls_config_checks.checkSecureCookie();
+    printline("all TLS config checks passed");
+}
